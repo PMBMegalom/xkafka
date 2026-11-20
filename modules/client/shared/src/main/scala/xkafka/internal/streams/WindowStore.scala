@@ -32,6 +32,24 @@ import cats.syntax.all.*
 import fs2.Chunk
 import xkafka.streams.Subtopology
 
+/** Store keys made of a serialized key and a few bytes, written into one array, which the store's ordering reads without going through a chunk made
+  * of parts.
+  */
+private[streams] object StoreKey:
+  /** `serialized` followed by the `size` bytes `write` puts. */
+  def suffixed(serialized: Chunk[Byte], size: Int)(write: ByteBuffer => ByteBuffer): Chunk[Byte] =
+    val bytes = new Array[Byte](serialized.size + size)
+    serialized.copyToArray(bytes)
+    write(ByteBuffer.wrap(bytes, serialized.size, size)): Unit
+    Chunk.array(bytes)
+
+  /** The `size` bytes `write` puts followed by `serialized`. */
+  def prefixed(serialized: Chunk[Byte], size: Int)(write: ByteBuffer => ByteBuffer): Chunk[Byte] =
+    val bytes = new Array[Byte](size + serialized.size)
+    write(ByteBuffer.wrap(bytes, 0, size)): Unit
+    serialized.copyToArray(bytes, size)
+    Chunk.array(bytes)
+
 /** A window store as Java's in-memory window store keeps one. Its contents are keyed as its changelog is: the serialized key, the window's start as
   * eight big-endian bytes, and a sequence number of four, which stays 0 for a store that keeps one value per key and window. Its clock is the latest
   * window start it has held; a window whose start is a retention or more behind the clock has expired, reads as absent, and is not kept.
@@ -50,7 +68,7 @@ private[xkafka] object WindowStore:
     List("cleanup.policy" -> "compact,delete", "message.timestamp.type" -> "CreateTime", "retention.ms" -> kept.toString)
 
   /** The key of a key's window starting at `start`. */
-  def key(serialized: Chunk[Byte], start: Long): Chunk[Byte] = serialized ++ Chunk.array(ByteBuffer.allocate(12).putLong(start).putInt(0).array)
+  def key(serialized: Chunk[Byte], start: Long): Chunk[Byte] = StoreKey.suffixed(serialized, 12)(_.putLong(start).putInt(0))
 
   /** The start of the window a key names. */
   def startOf(key: Chunk[Byte]): Long = ByteBuffer.wrap(key.drop(key.size - 12).take(8).toArray).getLong
@@ -79,8 +97,7 @@ private[xkafka] object WindowStore:
   */
 private[xkafka] object SessionStore:
   /** The key of a key's session from `start` to `end`. */
-  def key(serialized: Chunk[Byte], start: Long, end: Long): Chunk[Byte] =
-    serialized ++ Chunk.array(ByteBuffer.allocate(16).putLong(end).putLong(start).array)
+  def key(serialized: Chunk[Byte], start: Long, end: Long): Chunk[Byte] = StoreKey.suffixed(serialized, 16)(_.putLong(end).putLong(start))
 
   /** The end of the session a key names. */
   def endOf(key: Chunk[Byte]): Long = ByteBuffer.wrap(key.drop(key.size - 16).take(8).toArray).getLong
@@ -94,7 +111,7 @@ private[xkafka] object SessionStore:
 private[xkafka] object JoinWindowStore:
   /** The key of the record of `serialized` at `timestamp` with sequence number `sequence`. */
   def key(serialized: Chunk[Byte], timestamp: Long, sequence: Int): Chunk[Byte] =
-    serialized ++ Chunk.array(ByteBuffer.allocate(12).putLong(timestamp).putInt(sequence).array)
+    StoreKey.suffixed(serialized, 12)(_.putLong(timestamp).putInt(sequence))
 
   /** The sequence number a key carries. */
   def sequenceOf(key: Chunk[Byte]): Int = ByteBuffer.wrap(key.drop(key.size - 4).toArray).getInt
@@ -109,7 +126,7 @@ private[xkafka] object JoinWindowStore:
 private[xkafka] object SharedJoinStore:
   /** The key of a record of `serialized` at `timestamp` from the left side, or the right. */
   def key(timestamp: Long, left: Boolean, serialized: Chunk[Byte]): Chunk[Byte] =
-    Chunk.array(ByteBuffer.allocate(9).putLong(timestamp).put((if left then 1 else 0).toByte).array) ++ serialized
+    StoreKey.prefixed(serialized, 9)(_.putLong(timestamp).put((if left then 1 else 0).toByte))
 
   /** The time a key names. */
   def timestampOf(key: Chunk[Byte]): Long = ByteBuffer.wrap(key.take(8).toArray).getLong
