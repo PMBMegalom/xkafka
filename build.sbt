@@ -32,12 +32,12 @@ ThisBuild / tlMimaPreviousVersions ~= (_ - "0.8.0")
 
 val catsEffectVersion    = "3.7.1"
 val catsTaglessVersion   = "0.16.6"
-val fs2Version           = "3.14.0"
+val fs2Version           = "3.16.0"
 val circeVersion         = "0.14.17"
-val http4sVersion        = "0.23.38"
+val http4sVersion        = "0.23.39"
 val apacheAvroVersion    = "1.12.2"
-val jacksonVersion       = "2.22.4"    // Apache Avro's own jackson has known vulnerabilities
-val protobufJavaVersion  = "3.25.8"    // smithy4s's protobuf-java has known vulnerabilities
+val jacksonVersion       = "2.23.0"    // Apache Avro's own jackson has known vulnerabilities
+val protobufJavaVersion  = "3.25.9"    // smithy4s's protobuf-java has known vulnerabilities
 val confluentVersion     = "8.4.1"
 val scalapbVersion       = "0.11.21"
 val vulcanVersion        = "1.14.1"
@@ -45,13 +45,13 @@ val avro4sVersion        = "5.0.15"
 val scalaJavaTimeVersion = "2.11.0"
 val kafkaClientsVersion  = "4.4.0"
 val koffiVersion         = "3.3.3"
-val lz4JavaVersion       = "1.14.0"    // kafka-clients asks for 1.11.2, which has security advisories fixed in 1.11.4.
+val lz4JavaVersion       = "1.14.1"    // kafka-clients asks for 1.11.2, which has security advisories fixed in 1.11.4.
 val snappyJavaVersion    = "1.1.10.12" // kafka-clients asks for 1.1.10.7, which has security advisories fixed in 1.1.10.9.
 val nodeVersion          = "24"        // The Node.js release the JavaScript backend targets, matching .nvmrc.
 val librdkafkaVersion    = "2.16.0"
 val librdkafkaSha256     = "e6b61de61d3282879a88e4ee3d9f634a8b05bf78a9198dfc25c4820c0c9ed231"
-val rocksdbVersion       = "10.10.1.1" // rocksdbjni on the JVM, and the libraries its jar carries on the others
-val rocksdbSha256        = "e862cc37a22df8f1e7c12556f5141ce65d782af77e30aee1bd7d488d7c554fde"
+val rocksdbVersion       = "11.8.1"    // rocksdbjni on the JVM, and the libraries its jar carries on the others
+val rocksdbSha256        = "628ed387887f4a431df480857954df2a28b4389bfe24858ccdec611cabf65dbf"
 // The RocksDB release that jar carries, which the library reports of itself: a jar's version may add a fourth number for a build of one release.
 val rocksdbRelease         = rocksdbVersion.split('.').take(3).mkString(".")
 val munitVersion           = "1.3.6"
@@ -1290,7 +1290,7 @@ lazy val sbtCodegen = project
     headerLicense                 := Some(HeaderLicense.MIT("2026", "xkafka contributors")),
     scalaVersion                  := "2.12.21",
     crossScalaVersions            := Seq("2.12.21", "3.9.0"),
-    pluginCrossBuild / sbtVersion := (if (scalaBinaryVersion.value == "2.12") "1.10.0" else "2.1.0"),
+    pluginCrossBuild / sbtVersion := (if (scalaBinaryVersion.value == "2.12") "1.10.11" else "2.1.0"),
     tlVersionIntroduced           := Map("2.12" -> "0.8.0", "3" -> "0.8.0"),
     // The plugin takes none of the other modules' common settings, so it carries the licence as their jars do.
     Compile / packageBin / mappings += (repositoryRoot / "LICENSE" -> "META-INF/LICENSE"),
