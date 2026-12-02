@@ -147,8 +147,8 @@
         <code>xkafka-avro4s</code> to write and read them with the registry&#39;s schemas. Both
         modules run on the JVM only, because vulcan and avro4s do.</p>
         <pre class="keep-together pdf epub"><code class="nohighlight"><span class="comment">// Add vulcan and avro4s serdes; each module is for the JVM only
-</span><span class="identifier">libraryDependencies</span><span> += </span><span class="string-literal">&quot;io.github.pmbmegalom&quot;</span><span> %% </span><span class="string-literal">&quot;xkafka-avro-vulcan&quot;</span><span> % </span><span class="string-literal">&quot;0.7.1&quot;</span><span>
-</span><span class="identifier">libraryDependencies</span><span> += </span><span class="string-literal">&quot;io.github.pmbmegalom&quot;</span><span> %% </span><span class="string-literal">&quot;xkafka-avro4s&quot;</span><span>      % </span><span class="string-literal">&quot;0.7.1&quot;</span></code></pre>
+</span><span class="identifier">libraryDependencies</span><span> += </span><span class="string-literal">&quot;io.github.pmbmegalom&quot;</span><span> %% </span><span class="string-literal">&quot;xkafka-avro-vulcan&quot;</span><span> % </span><span class="string-literal">&quot;0.8.0&quot;</span><span>
+</span><span class="identifier">libraryDependencies</span><span> += </span><span class="string-literal">&quot;io.github.pmbmegalom&quot;</span><span> %% </span><span class="string-literal">&quot;xkafka-avro4s&quot;</span><span>      % </span><span class="string-literal">&quot;0.8.0&quot;</span></code></pre>
         <pre><code class="nohighlight"><span class="comment">// Visits, written and read by vulcan&#39;s codec
 </span><span class="keyword">import</span><span> </span><span class="identifier">cats</span><span>.</span><span class="identifier">effect</span><span>.</span><span class="type-name">IO</span><span>
 </span><span class="keyword">import</span><span> </span><span class="identifier">cats</span><span>.</span><span class="identifier">syntax</span><span>.</span><span class="identifier">all</span><span>.*
@@ -253,7 +253,7 @@
         <p>If your .proto files come first and ScalaPB generates your messages from them,
         <code>xkafka-protobuf-scalapb</code> writes and reads those messages:</p>
         <pre class="keep-together pdf epub"><code class="nohighlight"><span class="comment">// Add Protobuf serdes for the messages ScalaPB generates
-</span><span class="identifier">libraryDependencies</span><span> += </span><span class="string-literal">&quot;io.github.pmbmegalom&quot;</span><span> %%% </span><span class="string-literal">&quot;xkafka-protobuf-scalapb&quot;</span><span> % </span><span class="string-literal">&quot;0.7.1&quot;</span></code></pre>
+</span><span class="identifier">libraryDependencies</span><span> += </span><span class="string-literal">&quot;io.github.pmbmegalom&quot;</span><span> %%% </span><span class="string-literal">&quot;xkafka-protobuf-scalapb&quot;</span><span> % </span><span class="string-literal">&quot;0.8.0&quot;</span></code></pre>
         <pre class="keep-together pdf epub"><code class="nohighlight"><span class="comment">// Orders, a message ScalaPB generated from shop.proto, written and read with the registry&#39;s schemas
 </span><span class="keyword">import</span><span> </span><span class="identifier">cats</span><span>.</span><span class="identifier">effect</span><span>.</span><span class="type-name">IO</span><span>
 
@@ -291,7 +291,7 @@
         the JVM, Scala.js and Scala Native. It can also write them as Protobuf; see
         <a href="#smithy4s-types-as-protobuf">smithy4s types as Protobuf</a>.</p>
         <pre class="keep-together pdf epub"><code class="nohighlight"><span class="comment">// Add JSON and Protobuf serdes for the types smithy4s generates
-</span><span class="identifier">libraryDependencies</span><span> += </span><span class="string-literal">&quot;io.github.pmbmegalom&quot;</span><span> %%% </span><span class="string-literal">&quot;xkafka-smithy4s&quot;</span><span> % </span><span class="string-literal">&quot;0.7.1&quot;</span></code></pre>
+</span><span class="identifier">libraryDependencies</span><span> += </span><span class="string-literal">&quot;io.github.pmbmegalom&quot;</span><span> %%% </span><span class="string-literal">&quot;xkafka-smithy4s&quot;</span><span> % </span><span class="string-literal">&quot;0.8.0&quot;</span></code></pre>
         <pre class="keep-together pdf epub"><code class="nohighlight"><span class="comment">// Orders, a structure smithy4s generated from shop.smithy
 </span><span class="keyword">import</span><span> </span><span class="identifier">cats</span><span>.</span><span class="identifier">effect</span><span>.</span><span class="type-name">IO</span><span>
 

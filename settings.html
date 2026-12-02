@@ -184,6 +184,7 @@
           <li><code>metadataRefreshInterval</code> is at most
           <code>ClientSettings.MetadataRefreshIntervalLimit</code> (1 hour).</li>
           <li><code>fetchWait</code> may be zero, and at most <code>ConsumerSettings.FetchWaitLimit</code> (5 minutes).</li>
+          <li><code>maxPollRecords</code> is from 1 to <code>ConsumerSettings.MaxPollRecordsLimit</code> (100,000).</li>
           <li>The streams <code>taskTimeout</code> may be zero.</li>
           <li>Under exactly-once, a streams <code>commitInterval</code> must be at most
           <code>StreamsSettings.TransactionTimeout</code> (10 seconds), as Java refuses, since the
@@ -234,7 +235,7 @@
         another. Those that can make the settings invalid return
         <code>ValidatedNel[SettingsError, *]</code> and validate the result in full: every one
         that sets a duration or properties, and <code>withBootstrapServers</code>, <code>withAcks</code>,
-        <code>withIdempotence</code>, <code>withBatchSize</code>, <code>withGroupInstanceId</code>,
+        <code>withIdempotence</code>, <code>withBatchSize</code>, <code>withMaxPollRecords</code>, <code>withGroupInstanceId</code>,
         <code>withRebalanceSafeCommits</code>, <code>withStartingOffsets</code>, <code>withoutSessionTimeout</code>, and
         <code>withoutHeartbeatInterval</code>, and <code>TlsSettings</code>&#39; <code>withCertificateAuthority</code> and
         <code>withClientCertificate</code>, <code>SaslSettings</code>&#39; <code>withCredentials</code>, and the
@@ -352,6 +353,11 @@
               <td>how long the broker may hold a fetch waiting for records, from zero up to 5m</td>
             </tr>
             <tr>
+              <td><code>maxPollRecords</code></td>
+              <td>500</td>
+              <td>the most records one poll takes from the backend, from 1 up to 100,000</td>
+            </tr>
+            <tr>
               <td><code>rebalanceSafeCommits</code></td>
               <td>none</td>
               <td>how long a partition being taken away waits for the records handed out from it to be committed</td>
@@ -375,6 +381,13 @@
         be gathered. The Java client calls this setting <code>fetch.max.wait.ms</code> and
         librdkafka <code>fetch.wait.max.ms</code>. Both are <a href="#managed-properties">managed properties</a>,
         so set it through <code>withFetchWait</code>.</p>
+        <p><code>maxPollRecords</code> is the most records the consumer takes from the backend at a
+        time, from those the backend has already fetched. It also bounds the records
+        waiting unread: while that many or more do, the consumer stops fetching. The Java client calls it
+        <code>max.poll.records</code>, a <a href="#managed-properties">managed property</a> set through
+        <code>withMaxPollRecords</code>. librdkafka&#39;s <code>max.poll.records</code> applies only to share
+        consumers, which xkafka does not use: its consumer hands over one message at a
+        time, and xkafka takes up to this many of those librdkafka holds at each poll.</p>
         <p>See <a href="offsets.html">Offsets</a> for commit recovery, the commit timeout, assignment
         fencing, rebalance-safe commits, and starting offsets, <a href="transactions.html">Transactions</a> for the isolation level, and
         <a href="consuming.html#group-membership">Group membership</a> for <code>groupInstanceId</code> and the
