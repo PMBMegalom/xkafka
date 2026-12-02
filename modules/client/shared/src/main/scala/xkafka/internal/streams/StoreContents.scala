@@ -80,14 +80,21 @@ private[xkafka] object StoreContents:
   /** Keys by their bytes taken as unsigned, a shorter key before a longer one it starts, as Java and a store on disk order them. */
   val keys: Ordering[Chunk[Byte]] =
     (a, b) =>
-      val common = math.min(a.size, b.size)
-      @scala.annotation.tailrec
-      def from(at: Int): Int =
-        if at == common then Integer.compare(a.size, b.size)
-        else
-          val order = Integer.compare(a(at) & 0xff, b(at) & 0xff)
-          if order != 0 then order else from(at + 1)
-      from(0)
+      // Keys read and written are held in arrays of bytes, which these are without a copy; a chunk held otherwise is copied into one.
+      val left  = a.toArraySlice[Byte]
+      val right = b.toArraySlice[Byte]
+      compared(left.values, left.offset, left.length, right.values, right.offset, right.length)
+
+  /** Two runs of bytes by their bytes taken as unsigned, a shorter run before a longer one it starts. */
+  private def compared(left: Array[Byte], leftFrom: Int, leftSize: Int, right: Array[Byte], rightFrom: Int, rightSize: Int): Int =
+    val common = math.min(leftSize, rightSize)
+    @scala.annotation.tailrec
+    def from(at: Int): Int =
+      if at == common then Integer.compare(leftSize, rightSize)
+      else
+        val order = Integer.compare(left(leftFrom + at) & 0xff, right(rightFrom + at) & 0xff)
+        if order != 0 then order else from(at + 1)
+    from(0)
 
   val empty: StoreContents = StoreContents(TreeMap.empty(using keys))
 

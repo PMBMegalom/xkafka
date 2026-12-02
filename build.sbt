@@ -27,14 +27,17 @@ ThisBuild / licenses        := Seq("MIT" -> url("https://opensource.org/license/
 ThisBuild / tlJdkRelease    := Some(17)
 ThisBuild / tlFatalWarnings := true
 
+// v0.8.0 was tagged but never published, and moves to the commit that releases it; until then there is nothing to compare with.
+ThisBuild / tlMimaPreviousVersions ~= (_ - "0.8.0")
+
 val catsEffectVersion    = "3.7.1"
 val catsTaglessVersion   = "0.16.6"
-val fs2Version           = "3.14.0"
+val fs2Version           = "3.16.0"
 val circeVersion         = "0.14.17"
-val http4sVersion        = "0.23.38"
+val http4sVersion        = "0.23.39"
 val apacheAvroVersion    = "1.12.2"
-val jacksonVersion       = "2.22.4"    // Apache Avro's own jackson has known vulnerabilities
-val protobufJavaVersion  = "3.25.8"    // smithy4s's protobuf-java has known vulnerabilities
+val jacksonVersion       = "2.23.0"    // Apache Avro's own jackson has known vulnerabilities
+val protobufJavaVersion  = "3.25.9"    // smithy4s's protobuf-java has known vulnerabilities
 val confluentVersion     = "8.4.1"
 val scalapbVersion       = "0.11.21"
 val vulcanVersion        = "1.14.1"
@@ -42,7 +45,7 @@ val avro4sVersion        = "5.0.15"
 val scalaJavaTimeVersion = "2.11.0"
 val kafkaClientsVersion  = "4.4.0"
 val koffiVersion         = "3.3.3"
-val lz4JavaVersion       = "1.14.0"    // kafka-clients asks for 1.11.2, which has security advisories fixed in 1.11.4.
+val lz4JavaVersion       = "1.14.1"    // kafka-clients asks for 1.11.2, which has security advisories fixed in 1.11.4.
 val snappyJavaVersion    = "1.1.10.12" // kafka-clients asks for 1.1.10.7, which has security advisories fixed in 1.1.10.9.
 val nodeVersion          = "24"        // The Node.js release the JavaScript backend targets, matching .nvmrc.
 val librdkafkaVersion    = "2.16.0"
@@ -1287,7 +1290,7 @@ lazy val sbtCodegen = project
     headerLicense                 := Some(HeaderLicense.MIT("2026", "xkafka contributors")),
     scalaVersion                  := "2.12.21",
     crossScalaVersions            := Seq("2.12.21", "3.9.0"),
-    pluginCrossBuild / sbtVersion := (if (scalaBinaryVersion.value == "2.12") "1.10.0" else "2.1.0"),
+    pluginCrossBuild / sbtVersion := (if (scalaBinaryVersion.value == "2.12") "1.10.11" else "2.1.0"),
     tlVersionIntroduced           := Map("2.12" -> "0.8.0", "3" -> "0.8.0"),
     // The plugin takes none of the other modules' common settings, so it carries the licence as their jars do.
     Compile / packageBin / mappings += (repositoryRoot / "LICENSE" -> "META-INF/LICENSE"),
