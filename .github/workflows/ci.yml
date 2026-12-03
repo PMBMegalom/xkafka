@@ -26,6 +26,7 @@ concurrency:
 jobs:
   build:
     name: Test
+    needs: [dependencies]
     strategy:
       fail-fast: true
       matrix:
@@ -56,11 +57,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
         if: matrix.project == 'rootJS'
@@ -175,11 +183,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Download target directories (3, rootJS)
         uses: actions/download-artifact@v6
@@ -237,6 +252,7 @@ jobs:
 
   dependency-submission:
     name: Submit Dependencies
+    needs: [dependencies]
     if: github.event.repository.fork == false && github.event_name != 'pull_request'
     strategy:
       matrix:
@@ -259,11 +275,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Submit Dependencies
         uses: scalacenter/sbt-dependency-submission@v2
@@ -296,8 +319,62 @@ jobs:
 
       - run: scala-steward validate-repo-config .scala-steward.conf
 
+  dependencies:
+    name: Dependencies
+    strategy:
+      matrix:
+        os: [ubuntu-24.04]
+        java: [temurin@17]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout current branch (full)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Setup Java (temurin@17)
+        id: setup-java-temurin-17
+        if: matrix.java == 'temurin@17'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Look for the build's dependencies
+        id: dependency-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
+          lookup-only: true
+
+      - name: Resolve the build's dependencies
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        run: sbt +update streamsFixture/update docs/update scalafmtSbtCheck kernelJVM/scalaCompilerBridgeBinaryJar sbtCodegen/compile Test/managedSources rootJS/scalaJSLinkerImpl
+
+      - name: Save the build's dependencies
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
+
   npm-librdkafka:
     name: Prebuilt librdkafka libraries
+    needs: [dependencies]
     strategy:
       matrix:
         os:
@@ -324,11 +401,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -415,6 +499,7 @@ jobs:
 
   npm-rocksdb:
     name: Prebuilt RocksDB shims
+    needs: [dependencies]
     strategy:
       fail-fast: false
       matrix:
@@ -442,11 +527,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -548,6 +640,7 @@ jobs:
 
   integration:
     name: Broker-backed integration tests
+    needs: [dependencies]
     strategy:
       fail-fast: true
       matrix:
@@ -572,11 +665,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -632,6 +732,7 @@ jobs:
 
   streams-integration:
     name: Streams broker tests
+    needs: [dependencies]
     strategy:
       fail-fast: true
       matrix:
@@ -656,11 +757,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -716,6 +824,7 @@ jobs:
 
   native-leaks:
     name: Native leak check
+    needs: [dependencies]
     strategy:
       matrix:
         os: [ubuntu-24.04]
@@ -738,11 +847,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -767,6 +883,7 @@ jobs:
 
   sbt-plugin:
     name: sbt plugin
+    needs: [dependencies]
     strategy:
       matrix:
         os: [ubuntu-24.04]
@@ -789,17 +906,25 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Generate classes from schema files in a build on sbt 1 and on sbt 2
         run: sbt sbtCodegen/scripted '++3.9.0 sbtCodegen/scripted'
 
   js-leaks:
     name: Scala.js leak check
+    needs: [dependencies]
     strategy:
       matrix:
         os: [ubuntu-24.04]
@@ -822,11 +947,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Cache the librdkafka library build
         uses: actions/cache@v6
@@ -877,11 +1009,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -915,6 +1054,7 @@ jobs:
 
   site:
     name: Generate Site
+    needs: [dependencies]
     strategy:
       matrix:
         os: [ubuntu-24.04]
@@ -936,11 +1076,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: sbt
 
-      - name: sbt update
-        if: matrix.java == 'temurin@17' && steps.setup-java-temurin-17.outputs.cache-hit == 'false'
-        run: sbt +update streamsFixture/update
+      - name: Keep Coursier's cache where Linux keeps it
+        run: echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV"
+
+      - name: Restore the build's dependencies
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Generate site
         run: sbt docs/tlSite

@@ -155,12 +155,69 @@ Global / concurrentRestrictions += Tags.limit(NativeTags.Link, 2)
 
 ThisBuild / githubWorkflowOSes := Seq("ubuntu-24.04", "macos-latest")
 
-// A job that finds no cached dependencies for the build resolves them all before saving them, including those of the streams fixture, which the
-// root does not aggregate, so the broker jobs that run it find them cached too.
-ThisBuild / githubWorkflowJobSetup ~= (_.map {
-  case step: WorkflowStep.Sbt if step.commands == List("+update") => step.withCommands(List("+update", "streamsFixture/update"))
-  case step                                                       => step
+// The dependencies job resolves the build's dependencies once a run and caches them, and every job that runs sbt waits for it and only restores
+// them. When each job resolved them itself, a change to the build sent some twenty jobs to Maven Central at once, which answered with HTTP 429,
+// and whichever job finished first saved the cache, without what only other jobs had fetched.
+// sbt fetches some artifacts only when a task needs them, so the job also runs the tasks that fetch the compiler bridges, scalafmt, the code
+// generators' tools and the Scala.js linkers; with these, every sbt command the workflow runs works offline, except that a macOS job fetches
+// its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name.
+// One cache serves Linux and macOS on either architecture, so Coursier is told to keep its cache on macOS where it does on Linux.
+val dependencyCachePaths = List("~/.cache/coursier/v1", "~/.sbt", "!~/.sbt/**/*.lock").mkString("\n")
+val dependencyCacheKey   = "sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}"
+val resolveDependencies  = List(
+  "+update",
+  "streamsFixture/update",
+  "docs/update",
+  "scalafmtSbtCheck",
+  "kernelJVM/scalaCompilerBridgeBinaryJar",
+  "sbtCodegen/compile",
+  "Test/managedSources",
+  "rootJS/scalaJSLinkerImpl"
+)
+val dependencyCacheId = "dependency-cache"
+
+def dependencyCache(action: String, name: String, params: (String, String)*): WorkflowStep.Use = WorkflowStep.Use(
+  UseRef.Public("actions", s"cache/$action", "v6"),
+  name = Some(name),
+  params = Map("path" -> dependencyCachePaths, "key" -> dependencyCacheKey) ++ params
+)
+val coursierCacheAsOnLinux = WorkflowStep.Run(
+  List("""echo "COURSIER_CACHE=$HOME/.cache/coursier/v1" >> "$GITHUB_ENV""""),
+  name = Some("Keep Coursier's cache where Linux keeps it")
+)
+val restoreDependencies = dependencyCache("restore", "Restore the build's dependencies")
+
+def isSetupJava(ref: UseRef): Boolean = ref match {
+  case UseRef.Public("actions", "setup-java", _) => true
+  case _                                         => false
+}
+
+// setup-java caches nothing, and the update each job ran on a cache miss becomes the restore.
+ThisBuild / githubWorkflowJobSetup ~= (_.flatMap {
+  case step: WorkflowStep.Use if isSetupJava(step.ref)            => List(step.withParams(step.params - "cache"))
+  case step: WorkflowStep.Sbt if step.commands == List("+update") => List(coursierCacheAsOnLinux, restoreDependencies)
+  case step                                                       => List(step)
 })
+
+ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
+  id = "dependencies",
+  name = "Dependencies",
+  steps = githubWorkflowJobSetup.value.toList.flatMap {
+    case step if step == restoreDependencies =>
+      val missing = Some(s"steps.$dependencyCacheId.outputs.cache-hit != 'true'")
+      List(
+        dependencyCache("restore", "Look for the build's dependencies", "lookup-only" -> "true").withId(Some(dependencyCacheId)),
+        WorkflowStep.Sbt(resolveDependencies, name = Some("Resolve the build's dependencies"), cond = missing),
+        dependencyCache("save", "Save the build's dependencies").withCond(missing)
+      )
+    case step => List(step)
+  },
+  oses = List("ubuntu-24.04"),
+  scalas = Nil,
+  sbtStepPreamble = Nil,
+  javas = List(JavaSpec.temurin("17")),
+  timeoutMinutes = Some(30)
+)
 
 // A failure on one entry cancels the others, so nothing waits on a matrix that has already failed.
 ThisBuild / githubWorkflowBuildMatrixFailFast := Some(true)
@@ -484,8 +541,12 @@ ThisBuild / githubWorkflowGeneratedCI := {
       job.withNeeds((job.needs ++ publishWaitsFor).distinct)
     else if (Set("dependency-submission", "site").contains(job.id)) job.withOses(List("ubuntu-24.04"))
     else job
-  }.map(job => job.withSteps(job.steps.map(expiring)))
+  }.map(job => job.withSteps(job.steps.map(expiring))).map(waitingForDependencies)
 }
+
+/** A job that restores the build's dependencies waits for the dependencies job, unless a job it waits for already does. */
+def waitingForDependencies(job: WorkflowJob): WorkflowJob =
+  if (job.steps.contains(restoreDependencies) && job.needs.isEmpty) job.withNeeds(List("dependencies")) else job
 
 // The Clean workflow deletes every artifact in the repository on each push, those of runs still going included, which
 // made the publish job of a run fail when another push came while it ran. Uploads expire instead.
