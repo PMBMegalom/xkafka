@@ -61,6 +61,7 @@ val catsLawsVersion        = "2.13.0"
 val disciplineMunitVersion = "2.0.0"
 val slf4jVersion           = "2.0.20"
 
+val librdkafkaArchive = taskKey[File]("Downloads the pinned librdkafka release once, and verifies it")
 val librdkafkaPrefix  = settingKey[File]("Directory containing the librdkafka include and lib directories")
 val prepareLibrdkafka = taskKey[File]("Downloads, verifies, and builds the pinned librdkafka release")
 
@@ -74,7 +75,8 @@ val forgetStaleLibrdkafka  = taskKey[Unit]("Removes the tests' installed library
 val npmLibrdkafkaMusl      =
   taskKey[File]("Builds the library for musl on this machine's architecture in an Alpine container, checks it loads there, and packages it")
 
-val prepareRocksdb     = taskKey[File]("Downloads and verifies the pinned rocksdbjni jar once, and extracts its RocksDB library for this platform")
+val rocksdbJar         = taskKey[File]("The pinned rocksdbjni jar, as the JVM client resolves it, verified against its checksum")
+val prepareRocksdb     = taskKey[File]("Extracts the RocksDB library for this platform from the pinned rocksdbjni jar")
 val sharedRocksdb      = taskKey[File]("Builds the RocksDB shim into the shared library the @xkafka/rocksdb npm packages carry")
 val npmRocksdbLocal    = settingKey[File]("The @xkafka/rocksdb package the tests install, which names this platform's package by path")
 val npmRocksdb         = taskKey[File]("Assembles the @xkafka/rocksdb npm package and the package for this platform")
@@ -85,8 +87,12 @@ val rocksdbShimTest    = taskKey[Unit]("Tests the RocksDB shim in C, through the
 val repositoryRoot = file(".")
 val isMacOs        = sys.props.getOrElse("os.name", "").toLowerCase.contains("mac")
 
-// The rocksdbjni jar and the libraries taken from it, which the JavaScript and Native builds share.
+// The libraries taken from the rocksdbjni jar, which the JavaScript and Native builds share.
 val rocksdbRoot = repositoryRoot / "target" / s"rocksdb-$rocksdbVersion"
+// What the build downloads itself, beside the dependencies sbt resolves, which the workflow keeps with them.
+val downloads = repositoryRoot / "target" / "downloads"
+
+def sha256(bytes: Array[Byte]): String = MessageDigest.getInstance("SHA-256").digest(bytes).iterator.map(byte => f"${byte & 0xff}%02x").mkString
 
 /** A file of this repository as the workflow names it, relative to the repository root. */
 def repositoryPath(file: File): String =
@@ -110,6 +116,9 @@ val installNativeDependencies = WorkflowStep.Run(
   cond = Some("startsWith(matrix.os, 'ubuntu')")
 )
 
+// What the musl library's build installs in its Alpine container.
+val librdkafkaMuslPackages = Seq("build-base", "perl", "bash", "curl", "linux-headers", "python3")
+
 // The JavaScript backend's library takes minutes to build, mostly compiling OpenSSL, so the librdkafka build behind it is kept between runs.
 // Only what linking the library and packaging it read is kept: the whole build is gigabytes, which pushes the repository's caches out.
 // The cache action takes its paths as one string, a path per line.
@@ -128,22 +137,19 @@ def cacheLibrdkafkaLibrary = Def.setting {
     "source/mklove/deps/src/zlib/LICENSE"
   )
   val paths = (built ++ licenses).map((client.js / librdkafkaLibraryBuild).value / _) ++ built.map((client.js / librdkafkaMuslBuild).value / _)
+  // The key names what the kept build is made from: the librdkafka release, the script that builds it, and the Alpine container the musl build
+  // runs in, with the packages it installs there. The shim is compiled after the cache is restored, so it is not among them.
+  val musl = s"node$nodeVersion-${sha256(librdkafkaMuslPackages.mkString(" ").getBytes("UTF-8")).take(12)}"
   WorkflowStep.Use(
     UseRef.Public("actions", "cache", "v6"),
     name = Some("Cache the librdkafka library build"),
     params = Map(
       "path" -> paths.map(repositoryPath).mkString("\n"),
-      "key"  -> "librdkafka-library-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-librdkafka-library.sh', 'build.sbt') }}"
+      "key"  -> (s"librdkafka-library-$${{ runner.os }}-$${{ runner.arch }}-$librdkafkaVersion-${librdkafkaSha256.take(12)}-$musl-" +
+        "${{ hashFiles('scripts/build-librdkafka-library.sh') }}")
     )
   )
 }
-
-// The rocksdbjni jar is downloaded once and kept, under a key that names the jar by its checksum.
-val cacheRocksdb = WorkflowStep.Use(
-  UseRef.Public("actions", "cache", "v6"),
-  name = Some("Cache the rocksdbjni jar"),
-  params = Map("path" -> repositoryPath(rocksdbRoot), "key" -> s"rocksdbjni-${rocksdbSha256.take(16)}")
-)
 
 ThisBuild / githubWorkflowBuildPreamble += setupNode.withCond(
   Some("matrix.project == 'rootJS'")
@@ -160,9 +166,10 @@ ThisBuild / githubWorkflowOSes := Seq("ubuntu-24.04", "macos-latest")
 // and whichever job finished first saved the cache, without what only other jobs had fetched.
 // sbt fetches some artifacts only when a task needs them, so the job also runs the tasks that fetch the compiler bridges, scalafmt, the code
 // generators' tools and the Scala.js linkers; with these, every sbt command the workflow runs works offline, except that a macOS job fetches
-// its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name.
+// its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name. The librdkafka release, which
+// the build downloads itself, is kept with them.
 // One cache serves Linux and macOS on either architecture, so Coursier is told to keep its cache on macOS where it does on Linux.
-val dependencyCachePaths = List("~/.cache/coursier/v1", "~/.sbt", "!~/.sbt/**/*.lock").mkString("\n")
+val dependencyCachePaths = List("~/.cache/coursier/v1", "~/.sbt", "!~/.sbt/**/*.lock", repositoryPath(downloads)).mkString("\n")
 val dependencyCacheKey   = "sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}"
 val resolveDependencies  = List(
   "+update",
@@ -172,7 +179,8 @@ val resolveDependencies  = List(
   "kernelJVM/scalaCompilerBridgeBinaryJar",
   "sbtCodegen/compile",
   "Test/managedSources",
-  "rootJS/scalaJSLinkerImpl"
+  "rootJS/scalaJSLinkerImpl",
+  "clientJS/librdkafkaArchive"
 )
 val dependencyCacheId = "dependency-cache"
 
@@ -238,7 +246,6 @@ ThisBuild / githubWorkflowBuildPreamble += WorkflowStep.Run(
   cond = Some("matrix.project == 'rootNative' && startsWith(matrix.os, 'macos')")
 )
 ThisBuild / githubWorkflowBuildPreamble += cacheLibrdkafkaLibrary.value.withCond(Some("matrix.project == 'rootJS'"))
-ThisBuild / githubWorkflowBuildPreamble += cacheRocksdb.withCond(Some("matrix.project == 'rootJS' || matrix.project == 'rootNative'"))
 
 // The jobs below build with the one Scala version the project has, so they need neither a Scala axis in their matrix nor the `++` that selects it.
 ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
@@ -322,7 +329,6 @@ ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
   steps = githubWorkflowJobSetup.value.toList ++ List(
     setupNode,
     cacheLibrdkafkaLibrary.value,
-    cacheRocksdb,
     // The shim test prints the stacks of a harness that hangs, through gdb on Linux. The runner's package index can name versions the mirrors no
     // longer hold, so it is refreshed first.
     WorkflowStep.Run(List("sudo apt-get update", "sudo apt-get install --yes gdb"), name = Some("Install gdb"), cond = Some("runner.os == 'Linux'")),
@@ -387,7 +393,6 @@ ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
     setupNode,
     installNativeDependencies,
     cacheLibrdkafkaLibrary.value.withCond(Some("matrix.platform == 'js'")),
-    cacheRocksdb.withCond(Some("matrix.platform != 'jvm'")),
     WorkflowStep.Run(
       List("scripts/integration-test.sh ${{ matrix.platform }}"),
       name = Some("Test the backend against Kafka, including TLS and SASL")
@@ -415,7 +420,6 @@ ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
     setupNode,
     installNativeDependencies,
     cacheLibrdkafkaLibrary.value.withCond(Some("matrix.platform == 'js'")),
-    cacheRocksdb.withCond(Some("matrix.platform != 'jvm'")),
     WorkflowStep.Run(
       List("scripts/integration-test.sh --streams ${{ matrix.platform }}"),
       name = Some("Test the streams engine against each supported Kafka release, beside Java Streams")
@@ -569,20 +573,23 @@ def runCommand(log: Logger, command: Seq[String], directory: File, environment: 
     sys.error(s"command failed (${command.mkString(" ")})")
 }
 
-/** Downloads the pinned librdkafka release into `buildRoot` once, and verifies it. */
-def fetchLibrdkafka(log: Logger, buildRoot: File): File = {
-  val archive  = buildRoot / s"librdkafka-$librdkafkaVersion.tar.gz"
+/** Downloads the pinned librdkafka release into `downloads` once, and verifies it. */
+def fetchLibrdkafka(log: Logger): File = {
+  val archive  = downloads / s"librdkafka-$librdkafkaVersion.tar.gz"
   val download = URI.create(s"https://github.com/confluentinc/librdkafka/archive/refs/tags/v$librdkafkaVersion.tar.gz").toURL
 
-  IO.createDirectory(buildRoot)
+  IO.createDirectory(downloads)
   if (!archive.isFile) {
     log.info(s"Downloading librdkafka $librdkafkaVersion")
-    val input = download.openStream()
-    try IO.write(archive, IO.readBytes(input))
+    // Written beside the archive and renamed into place, so a build running at the same time never reads half of it.
+    val partial = java.io.File.createTempFile("librdkafka", ".part", downloads)
+    val input   = download.openStream()
+    try IO.transfer(input, partial)
     finally input.close()
+    IO.move(partial, archive)
   }
 
-  val actualSha256 = MessageDigest.getInstance("SHA-256").digest(IO.readBytes(archive)).iterator.map(byte => f"${byte & 0xff}%02x").mkString
+  val actualSha256 = sha256(IO.readBytes(archive))
   if (actualSha256 != librdkafkaSha256)
     sys.error(s"librdkafka checksum mismatch: expected $librdkafkaSha256, got $actualSha256")
   archive
@@ -707,23 +714,15 @@ def writeUmbrellaPackage(directory: File, clientBase: File, platforms: Seq[(Stri
   )
 }
 
-/** Downloads the pinned rocksdbjni jar from Maven Central once, and verifies it. */
-def fetchRocksdb(log: Logger): File = {
-  val jar      = rocksdbRoot / s"rocksdbjni-$rocksdbVersion.jar"
-  val download = URI.create(s"https://repo1.maven.org/maven2/org/rocksdb/rocksdbjni/$rocksdbVersion/rocksdbjni-$rocksdbVersion.jar").toURL
-
-  IO.createDirectory(rocksdbRoot)
-  if (!jar.isFile) {
-    log.info(s"Downloading rocksdbjni $rocksdbVersion")
-    // Written beside the jar and renamed into place, so a build running at the same time never reads half of it.
-    val partial = java.io.File.createTempFile("rocksdbjni", ".part", rocksdbRoot)
-    val input   = download.openStream()
-    try IO.transfer(input, partial)
-    finally input.close()
-    IO.move(partial, jar)
+/** The pinned rocksdbjni jar among the JVM client's resolved dependencies, where it is optional, verified against its checksum. */
+def verifiedRocksdbJar(report: UpdateReport): File = {
+  val jars = report.select(configurationFilter(), moduleFilter("org.rocksdb", "rocksdbjni", rocksdbVersion), artifactFilter(`type` = "jar")).distinct
+  val jar  = jars match {
+    case Seq(only) => only
+    case other     => sys.error(s"expected the JVM client to resolve one rocksdbjni $rocksdbVersion jar, found ${other.mkString(", ")}")
   }
 
-  val actualSha256 = MessageDigest.getInstance("SHA-256").digest(IO.readBytes(jar)).iterator.map(byte => f"${byte & 0xff}%02x").mkString
+  val actualSha256 = sha256(IO.readBytes(jar))
   if (actualSha256 != rocksdbSha256)
     sys.error(s"rocksdbjni checksum mismatch: expected $rocksdbSha256, got $actualSha256")
   jar
@@ -740,11 +739,10 @@ val rocksdbLibraries = Map(
 )
 
 /** The RocksDB library of one platform, taken from the verified jar the first time it is asked for. */
-def rocksdbLibrary(log: Logger, platform: String): File = {
+def rocksdbLibrary(jar: File, platform: String): File = {
   val name    = rocksdbLibraries.getOrElse(platform, sys.error(s"rocksdbjni carries no library for $platform"))
   val library = rocksdbRoot / platform / name
-  if (!library.isFile) {
-    val jar = fetchRocksdb(log)
+  if (!library.isFile)
     IO.withTemporaryDirectory(
       staging => {
         IO.unzip(jar, staging, new ExactFilter(name)): Unit
@@ -752,7 +750,6 @@ def rocksdbLibrary(log: Logger, platform: String): File = {
       },
       keepDirectory = false
     )
-  }
   library
 }
 
@@ -1056,6 +1053,11 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
     buildInfoKeys    := Seq[BuildInfoKey](version, "rocksdb" -> rocksdbRelease, "rocksdbjni" -> rocksdbVersion),
     buildInfoOptions ++= Seq(BuildInfoOption.PackagePrivate, BuildInfoOption.ConstantValue)
   )
+  // The JavaScript and Native builds both build the pinned librdkafka, and take their RocksDB library from the jar the JVM client resolves.
+  .platformsSettings(JSPlatform, NativePlatform)(
+    librdkafkaArchive := fetchLibrdkafka(streams.value.log),
+    rocksdbJar        := verifiedRocksdbJar((LocalProject("clientJVM") / update).value)
+  )
   .jsConfigure(
     _.enablePlugins(ScalaJSBundlerPlugin)
   )
@@ -1079,7 +1081,8 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
       val output    = target.value / "xkafka-librdkafka" / (if (isMacOs) "libxkafka_librdkafka.dylib" else "libxkafka_librdkafka.so")
       val built     = buildRoot / ".shim-id"
       if (!output.isFile || !built.isFile || IO.read(built) != librdkafkaShimId) {
-        runCommand(log, librdkafkaLibraryCommand(buildRoot, fetchLibrdkafka(log, buildRoot), output), buildRoot)
+        IO.createDirectory(buildRoot)
+        runCommand(log, librdkafkaLibraryCommand(buildRoot, fetchLibrdkafka(log), output), buildRoot)
         IO.write(built, librdkafkaShimId)
       }
       output
@@ -1099,7 +1102,7 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
       val log       = streams.value.log
       val buildRoot = librdkafkaLibraryBuild.value
       val output    = librdkafkaMuslBuild.value / "libxkafka_librdkafka.so"
-      val build     = librdkafkaLibraryCommand(librdkafkaMuslBuild.value, fetchLibrdkafka(log, buildRoot), output).mkString(" ")
+      val build     = librdkafkaLibraryCommand(librdkafkaMuslBuild.value, fetchLibrdkafka(log), output).mkString(" ")
       val project   = repositoryRoot.getAbsolutePath
       val check     =
         s"mkdir -p /tmp/koffi && npm install --silent --no-audit --no-fund --prefix /tmp/koffi koffi@$koffiVersion && " +
@@ -1117,7 +1120,7 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
           s"node:$nodeVersion-alpine",
           "sh",
           "-c",
-          s"apk add --no-cache build-base perl bash curl linux-headers python3 >/dev/null && $build && $check"
+          s"apk add --no-cache ${librdkafkaMuslPackages.mkString(" ")} >/dev/null && $build && $check"
         ),
         repositoryRoot
       )
@@ -1126,7 +1129,7 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
       writePlatformPackage(npmLibrdkafkaPackages.value, hostNpmPlatform.replace("-gnu", "-musl"), output, buildRoot / "source")
     },
     forgetStaleLibrdkafka := forgetStalePackage((Test / npmUpdate / crossTarget).value, baseDirectory.value, "librdkafka", librdkafkaShimId),
-    prepareRocksdb        := rocksdbLibrary(streams.value.log, hostNpmPlatform),
+    prepareRocksdb        := rocksdbLibrary(rocksdbJar.value, hostNpmPlatform),
     // The shim alone, which opens the RocksDB library rocksdbjni carries, so it builds in moments.
     sharedRocksdb := {
       val log    = streams.value.log
@@ -1153,7 +1156,7 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
       val log      = streams.value.log
       val platform = s"linux-${hostNpmPlatform.split('-')(1)}-musl" // The container runs on this machine's architecture.
       val output   = target.value / "xkafka-rocksdb-musl" / "libxkafka_rocksdb.so"
-      val library  = rocksdbLibrary(log, platform)
+      val library  = rocksdbLibrary(rocksdbJar.value, platform)
       val project  = repositoryRoot.getAbsolutePath
       val check    =
         s"mkdir -p /tmp/koffi && npm install --silent --no-audit --no-fund --prefix /tmp/koffi koffi@$koffiVersion && " +
@@ -1235,7 +1238,7 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
 
         IO.delete(source)
         IO.createDirectory(source)
-        run(Seq("tar", "-xzf", fetchLibrdkafka(log, buildRoot).getAbsolutePath, "--strip-components=1", "-C", source.getAbsolutePath), buildRoot)
+        run(Seq("tar", "-xzf", fetchLibrdkafka(log).getAbsolutePath, "--strip-components=1", "-C", source.getAbsolutePath), buildRoot)
         val prefixes      = homebrewPrefixes
         val includeFlags  = prefixes.map(prefix => s"-I${prefix.getAbsolutePath}/include")
         val libraryFlags  = prefixes.map(prefix => s"-L${prefix.getAbsolutePath}/lib")
@@ -1278,7 +1281,7 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
 
       prefix
     },
-    prepareRocksdb := rocksdbLibrary(streams.value.log, hostNpmPlatform),
+    prepareRocksdb := rocksdbLibrary(rocksdbJar.value, hostNpmPlatform),
     // A Native program finds the RocksDB library where XKAFKA_ROCKSDB_LIBRARY says, so the tests name the one extracted for this platform.
     Test / envVars += "XKAFKA_ROCKSDB_LIBRARY" -> prepareRocksdb.value.getAbsolutePath,
     Compile / nativeLink                       := (Compile / nativeLink).dependsOn(prepareLibrdkafka).value,
