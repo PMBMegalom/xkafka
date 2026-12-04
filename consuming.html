@@ -355,7 +355,9 @@
         <h2 id="inspecting-the-consumer" class="section"><a class="anchor-link left" href="#inspecting-the-consumer"><i class="icofont-laika link">&#xef71;</i></a>Inspecting the consumer</h2>
         <p>Within the consumer resource:</p>
         <ul>
-          <li><code>assignment</code> reports the currently assigned topic-partitions.</li>
+          <li><code>assignment</code> reports the topic-partitions assigned to the consumer. A
+          partition appears once the consumer has taken it over in a rebalance, so the
+          consumer can commit for every partition it reports.</li>
           <li><code>assignmentChanges</code> emits the current assignment and then each distinct one.</li>
           <li><code>committed</code> returns broker-stored next offsets, with the leader epoch and
           metadata each was committed with, and <code>None</code> for a partition with no

@@ -189,10 +189,12 @@
         on Java 17 or newer.</p>
         
         <h2 id="scala-js" class="section"><a class="anchor-link left" href="#scala-js"><i class="icofont-laika link">&#xef71;</i></a>Scala.js</h2>
-        <p>On Scala.js, xkafka runs on Node.js 24, not in browsers. It uses librdkafka from
-        the npm package <code>@xkafka/librdkafka</code>, which ships a prebuilt library for each
-        platform it supports, so you install nothing else. The sbt-scalajs-bundler
-        plugin installs the package. Add it, and enable it in your Scala.js project:</p>
+        <p>On Scala.js, xkafka runs on Node.js 24, not in browsers. Your build needs
+        sbt-scalajs 1.23.0 or newer: earlier versions refuse to link xkafka.</p>
+        <p>It uses librdkafka from the npm package <code>@xkafka/librdkafka</code>, which ships a
+        prebuilt library for each platform it supports, so you install nothing else.
+        The sbt-scalajs-bundler plugin installs the package. Add it, and enable it in
+        your Scala.js project:</p>
         <pre class="keep-together pdf epub"><code class="nohighlight"><span class="comment">// In project/plugins.sbt: add the plugin that installs the npm package
 </span><span class="identifier">addSbtPlugin</span><span>(</span><span class="string-literal">&quot;ch.epfl.scala&quot;</span><span> % </span><span class="string-literal">&quot;sbt-scalajs-bundler&quot;</span><span> % </span><span class="string-literal">&quot;0.21.1&quot;</span><span>)</span></code></pre>
         <pre class="keep-together pdf epub"><code class="nohighlight"><span class="comment">// In build.sbt: enable that plugin for the Scala.js side of a cross project
