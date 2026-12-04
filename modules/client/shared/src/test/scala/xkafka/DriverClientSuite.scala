@@ -437,6 +437,25 @@ final class DriverClientSuite extends CatsEffectSuite:
           _       <- looking.cancel
         yield assertEquals(reports.map(report => (report.assigned.size, report.leases.values.toList)), Vector((0, Nil), (1, List(1L)), (0, List(1L))))
 
+  test("a partition is reported revoked until the rebalance that assigns it again is applied, though the backend already reports it assigned"):
+    FakeDriver(reportsRaised = true).flatMap: fake =>
+      new DriverClient[IO](fake).consumer(consumerSettings, topics).use: consumer =>
+        for
+          _        <- fake.assign *> consumer.assignmentChanges.find(_.nonEmpty).compile.drain
+          released <- Deferred[IO, Unit]
+          // As the Java consumer does under the eager protocol: the next assignment is raised with the revocation, and reported at once.
+          _       <- fake.holdNextAssignment(released) *> fake.revoke *> fake.assign
+          between <- consumer.assignmentChanges.find(_.isEmpty).compile.last.timeout(5.seconds).attempt
+          during  <- consumer.assignment
+          _       <- released.complete(())
+          after   <- consumer.assignmentChanges.find(_.nonEmpty).compile.lastOrError.timeout(5.seconds)
+          now     <- consumer.assignment
+        yield
+          assertEquals(between, Right(Some(Set.empty[TopicPartition])), "the partition was reported assigned before its assignment was leased")
+          assertEquals(during, Set.empty[TopicPartition])
+          assertEquals(after, Set(eventsZero))
+          assertEquals(now, Set(eventsZero))
+
   test("a record from a poll a revocation interrupted is not handed out, and the next, read under the new assignment, is and can be recorded"):
     FakeDriver().flatMap: fake =>
       transactional(fake, consumerSettings): (producer, consumer) =>
@@ -851,7 +870,10 @@ final class DriverClientSuite extends CatsEffectSuite:
       commitFailures: Ref[IO, List[Throwable]],
       beginGate: Option[(Deferred[IO, Unit], Deferred[IO, Unit])],
       abortFailures: Ref[IO, List[Throwable]],
-      offsetCommitFailure: Option[Throwable]
+      offsetCommitFailure: Option[Throwable],
+      reportsRaised: Boolean,
+      raised: Ref[IO, Boolean],
+      assignGate: Ref[IO, Option[Deferred[IO, Unit]]]
   ) extends KafkaDriver[IO]:
     type Client        = String
     type Batch         = Int
@@ -868,14 +890,17 @@ final class DriverClientSuite extends CatsEffectSuite:
     def until(condition: Vector[String] => Boolean): IO[Unit] =
       calls.map(condition).flatMap(done => if done then IO.unit else IO.sleep(5.millis) *> until(condition))
 
-    def assign: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(1, 1, List(partition)))
+    def assign: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(1, 1, List(partition))) *> raised.set(true)
 
-    def revoke: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(0, 0, List(partition)))
+    def revoke: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(0, 0, List(partition))) *> raised.set(false)
 
-    def lose: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(2, 2, List(partition)))
+    def lose: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(2, 2, List(partition))) *> raised.set(false)
 
     /** Raises a rebalance of another kind, which librdkafka raises to clear the assignment and resynchronise. */
-    def resynchronise: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(3, 3, Nil))
+    def resynchronise: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(3, 3, Nil)) *> raised.set(false)
+
+    /** Holds the next assignment the client takes before it leases the partitions, until `released` completes. */
+    def holdNextAssignment(released: Deferred[IO, Unit]): IO[Unit] = assignGate.set(Some(released))
 
     /** Raises an assignment the client fails to apply. */
     def unappliable: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(9, 1, List(partition)))
@@ -1040,10 +1065,15 @@ final class DriverClientSuite extends CatsEffectSuite:
     private def started(start: StartAt): IO[Unit] =
       record(s"start ${start.partition.topic.value}-${start.partition.partition.value} at ${start.offset} in epoch ${start.leaderEpoch}")
 
-    override def cooperative(consumer: Client): IO[Boolean] = IO.pure(false)
+    // The client asks this as it leases an assignment, so a held assignment waits here.
+    override def cooperative(consumer: Client): IO[Boolean] = assignGate.getAndSet(None).flatMap(_.traverse_(_.get)).as(false)
 
+    /** The applied assignment, as librdkafka reports it, or with `reportsRaised` the one the last rebalance raised, as the Java consumer reports it
+      * while its listener waits for the client.
+      */
     override def assignment(consumer: Client): IO[Vector[(String, Int)]] =
-      calls.map(log => if log.lastIndexOf("assign") > log.lastIndexOf("unassign") then Vector("events" -> 0) else Vector.empty)
+      val held = if reportsRaised then raised.get else calls.map(log => log.lastIndexOf("assign") > log.lastIndexOf("unassign"))
+      held.map(assigned => if assigned then Vector("events" -> 0) else Vector.empty)
 
     override def commit(consumer: Client, offsets: Vector[(TopicPartition, OffsetAndMetadata)], timeoutMillis: Int): IO[Unit] =
       record("commit") *> held(holdCommits) *> offsetCommitFailure.traverse_(IO.raiseError)
@@ -1151,7 +1181,8 @@ final class DriverClientSuite extends CatsEffectSuite:
         commitFailures: List[Throwable] = Nil,
         beginGate: Option[(Deferred[IO, Unit], Deferred[IO, Unit])] = None,
         abortFailures: List[Throwable] = Nil,
-        offsetCommitFailure: Option[Throwable] = None
+        offsetCommitFailure: Option[Throwable] = None,
+        reportsRaised: Boolean = false
     ): IO[FakeDriver] =
       (
         Ref.of[IO, Map[Int, Vector[EncodedRecord]]](Map.empty),
@@ -1164,8 +1195,10 @@ final class DriverClientSuite extends CatsEffectSuite:
         Ref.of[IO, Option[Deferred[IO, Unit]]](None),
         Ref.of[IO, Int](0),
         Ref.of[IO, List[Throwable]](commitFailures),
-        Ref.of[IO, List[Throwable]](abortFailures)
-      ).mapN((batches, flushed, log, queued, rebalances, inPoll, holds, pauseTake, servings, failures, aborts) =>
+        Ref.of[IO, List[Throwable]](abortFailures),
+        Ref.of[IO, Boolean](false),
+        Ref.of[IO, Option[Deferred[IO, Unit]]](None)
+      ).mapN((batches, flushed, log, queued, rebalances, inPoll, holds, pauseTake, servings, failures, aborts, raised, assignGate) =>
         new FakeDriver(
           batches,
           flushed,
@@ -1182,6 +1215,9 @@ final class DriverClientSuite extends CatsEffectSuite:
           failures,
           beginGate,
           aborts,
-          offsetCommitFailure
+          offsetCommitFailure,
+          reportsRaised,
+          raised,
+          assignGate
         )
       )

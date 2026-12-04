@@ -27,9 +27,6 @@ ThisBuild / licenses        := Seq("MIT" -> url("https://opensource.org/license/
 ThisBuild / tlJdkRelease    := Some(17)
 ThisBuild / tlFatalWarnings := true
 
-// v0.8.0 was tagged but never published, and moves to the commit that releases it; until then there is nothing to compare with.
-ThisBuild / tlMimaPreviousVersions ~= (_ - "0.8.0")
-
 val catsEffectVersion    = "3.7.1"
 val catsTaglessVersion   = "0.16.6"
 val fs2Version           = "3.16.0"
@@ -165,9 +162,9 @@ ThisBuild / githubWorkflowOSes := Seq("ubuntu-24.04", "macos-latest")
 // them. When each job resolved them itself, a change to the build sent some twenty jobs to Maven Central at once, which answered with HTTP 429,
 // and whichever job finished first saved the cache, without what only other jobs had fetched.
 // sbt fetches some artifacts only when a task needs them, so the job also runs the tasks that fetch the compiler bridges, scalafmt, the code
-// generators' tools and the Scala.js linkers; with these, every sbt command the workflow runs works offline, except that a macOS job fetches
-// its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name. The librdkafka release, which
-// the build downloads itself, is kept with them.
+// generators' tools, the Scala.js linkers and the releases MiMa compares with; with these, every sbt command the workflow runs works offline,
+// except that a macOS job fetches its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name.
+// The librdkafka release, which the build downloads itself, is kept with them.
 // One cache serves Linux and macOS on either architecture, so Coursier is told to keep its cache on macOS where it does on Linux.
 val dependencyCachePaths = List("~/.cache/coursier/v1", "~/.sbt", "!~/.sbt/**/*.lock", repositoryPath(downloads)).mkString("\n")
 val dependencyCacheKey   = "sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}"
@@ -180,7 +177,8 @@ val resolveDependencies  = List(
   "sbtCodegen/compile",
   "Test/managedSources",
   "rootJS/scalaJSLinkerImpl",
-  "clientJS/librdkafkaArchive"
+  "clientJS/librdkafkaArchive",
+  "mimaPreviousClassfiles"
 )
 val dependencyCacheId = "dependency-cache"
 
@@ -407,9 +405,9 @@ ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
   oses = List("ubuntu-24.04"),
   scalas = Nil,
   javas = List(JavaSpec.temurin("17")),
-  // Each backend runs on a runner of its own, with its own brokers, so the three run side by side.
+  // Each backend runs on a runner of its own, with its own brokers, so the three run side by side, and one that fails leaves the others to report.
   matrixAdds = Map("platform" -> List("jvm", "js", "native")),
-  matrixFailFast = Some(true),
+  matrixFailFast = Some(false),
   timeoutMinutes = Some(45)
 )
 
@@ -435,7 +433,7 @@ ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
   scalas = Nil,
   javas = List(JavaSpec.temurin("17")),
   matrixAdds = Map("platform" -> List("jvm", "js", "native")),
-  matrixFailFast = Some(true),
+  matrixFailFast = Some(false),
   // The JavaScript tests take about 50 minutes, and building the librdkafka library when the cache has none adds over 15.
   timeoutMinutes = Some(75)
 )
