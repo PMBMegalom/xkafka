@@ -82,10 +82,13 @@ on Java 17 or newer.
 
 ## Scala.js
 
-On Scala.js, xkafka runs on Node.js 24, not in browsers. It uses librdkafka from
-the npm package `@xkafka/librdkafka`, which ships a prebuilt library for each
-platform it supports, so you install nothing else. The sbt-scalajs-bundler
-plugin installs the package. Add it, and enable it in your Scala.js project:
+On Scala.js, xkafka runs on Node.js 24, not in browsers. Your build needs
+sbt-scalajs 1.23.0 or newer: earlier versions refuse to link xkafka.
+
+It uses librdkafka from the npm package `@xkafka/librdkafka`, which ships a
+prebuilt library for each platform it supports, so you install nothing else.
+The sbt-scalajs-bundler plugin installs the package. Add it, and enable it in
+your Scala.js project:
 
 ```scala
 // In project/plugins.sbt: add the plugin that installs the npm package
