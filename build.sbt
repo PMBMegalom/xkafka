@@ -404,9 +404,9 @@ ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
   oses = List("ubuntu-24.04"),
   scalas = Nil,
   javas = List(JavaSpec.temurin("17")),
-  // Each backend runs on a runner of its own, with its own brokers, so the three run side by side.
+  // Each backend runs on a runner of its own, with its own brokers, so the three run side by side, and one that fails leaves the others to report.
   matrixAdds = Map("platform" -> List("jvm", "js", "native")),
-  matrixFailFast = Some(true),
+  matrixFailFast = Some(false),
   timeoutMinutes = Some(45)
 )
 
@@ -432,7 +432,7 @@ ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
   scalas = Nil,
   javas = List(JavaSpec.temurin("17")),
   matrixAdds = Map("platform" -> List("jvm", "js", "native")),
-  matrixFailFast = Some(true),
+  matrixFailFast = Some(false),
   // The JavaScript tests take about 50 minutes, and building the librdkafka library when the cache has none adds over 15.
   timeoutMinutes = Some(75)
 )

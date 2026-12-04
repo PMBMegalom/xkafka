@@ -636,7 +636,7 @@ jobs:
     name: Broker-backed integration tests
     needs: [dependencies]
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04]
         java: [temurin@17]
@@ -722,7 +722,7 @@ jobs:
     name: Streams broker tests
     needs: [dependencies]
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04]
         java: [temurin@17]
