@@ -357,7 +357,7 @@ jobs:
 
       - name: Resolve the build's dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'
-        run: sbt +update streamsFixture/update docs/update scalafmtSbtCheck kernelJVM/scalaCompilerBridgeBinaryJar sbtCodegen/compile Test/managedSources rootJS/scalaJSLinkerImpl clientJS/librdkafkaArchive
+        run: sbt +update streamsFixture/update docs/update scalafmtSbtCheck kernelJVM/scalaCompilerBridgeBinaryJar sbtCodegen/compile Test/managedSources rootJS/scalaJSLinkerImpl clientJS/librdkafkaArchive mimaPreviousClassfiles
 
       - name: Save the build's dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'

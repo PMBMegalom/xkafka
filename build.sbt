@@ -162,9 +162,9 @@ ThisBuild / githubWorkflowOSes := Seq("ubuntu-24.04", "macos-latest")
 // them. When each job resolved them itself, a change to the build sent some twenty jobs to Maven Central at once, which answered with HTTP 429,
 // and whichever job finished first saved the cache, without what only other jobs had fetched.
 // sbt fetches some artifacts only when a task needs them, so the job also runs the tasks that fetch the compiler bridges, scalafmt, the code
-// generators' tools and the Scala.js linkers; with these, every sbt command the workflow runs works offline, except that a macOS job fetches
-// its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name. The librdkafka release, which
-// the build downloads itself, is kept with them.
+// generators' tools, the Scala.js linkers and the releases MiMa compares with; with these, every sbt command the workflow runs works offline,
+// except that a macOS job fetches its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name.
+// The librdkafka release, which the build downloads itself, is kept with them.
 // One cache serves Linux and macOS on either architecture, so Coursier is told to keep its cache on macOS where it does on Linux.
 val dependencyCachePaths = List("~/.cache/coursier/v1", "~/.sbt", "!~/.sbt/**/*.lock", repositoryPath(downloads)).mkString("\n")
 val dependencyCacheKey   = "sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}"
@@ -177,7 +177,8 @@ val resolveDependencies  = List(
   "sbtCodegen/compile",
   "Test/managedSources",
   "rootJS/scalaJSLinkerImpl",
-  "clientJS/librdkafkaArchive"
+  "clientJS/librdkafkaArchive",
+  "mimaPreviousClassfiles"
 )
 val dependencyCacheId = "dependency-cache"
 
