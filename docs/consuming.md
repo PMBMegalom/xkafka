@@ -237,7 +237,9 @@ unread for that long if it does not.
 
 Within the consumer resource:
 
-- `assignment` reports the currently assigned topic-partitions.
+- `assignment` reports the topic-partitions assigned to the consumer. A
+  partition appears once the consumer has taken it over in a rebalance, so the
+  consumer can commit for every partition it reports.
 - `assignmentChanges` emits the current assignment and then each distinct one.
 - `committed` returns broker-stored next offsets, with the leader epoch and
   metadata each was committed with, and `None` for a partition with no

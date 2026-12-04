@@ -821,25 +821,32 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
     def applyQueued: F[Unit] =
       rebalances.tryTakeN(None).flatMap(_.traverse_(taken => client(driver.applyRebalance(client.handle, taken.event, Vector.empty))))
 
+    /** Each rebalance says how it changes the assignment, which is reported once it is applied. */
     private def rebalanced(poll: Poll[F])(taken: Rebalance[driver.Event]): F[Unit] =
       Ref.of[F, Vector[StartAt]](Vector.empty).flatMap: starts =>
-        val leasing =
+        val named                                                  = taken.partitions.flatMap(topicPartition).toSet
+        val leasing: F[Set[TopicPartition] => Set[TopicPartition]] =
           taken.kind match
-            case 1 => assigned(taken.partitions) *> starting(taken.partitions).flatMap(starts.set)
-            case 0 => handOver(taken.partitions) *> leases.revoke(taken.partitions)
+            case 1 => assigned(taken.partitions).flatMap: cooperative =>
+                starting(taken.partitions).flatMap(starts.set).as(held => if cooperative then held ++ named else named)
+            case 0 => handOver(taken.partitions) *> leases.revoke(taken.partitions).as(_ -- named)
             // Partitions the group has already given away can commit nothing more, so no commit is waited for, only a transaction already sending
             // offsets for them, which its timeout bounds.
-            case 2 => hold.lose(taken.partitions) *> leases.revoke(taken.partitions)
+            case 2 => hold.lose(taken.partitions) *> leases.revoke(taken.partitions).as(_ -- named)
             // Anything else clears the assignment to resynchronise, which loses what is assigned, as a lost assignment does, and ends every lease.
             case _ => assignments.get.map(_.assigned.toList.map(leaseKey)).flatMap(all => hold.lose(all) *> leases.revoke(all)) *>
-                leases.assign(Nil, replacing = true)
+                leases.assign(Nil, replacing = true).as(_ => Set.empty)
         val applying = starts.get.flatMap(chosen => client(driver.applyRebalance(client.handle, taken.event, chosen)))
-        poll(leasing).guarantee(applying) *> poll(reported.flatMap(assignments.set))
+        poll(leasing).guarantee(applying).flatMap(change => poll(reported(change)))
 
-    /** The assignment with the numbers the rebalances applied gave its partitions, which change only here, so the two agree. */
-    private def reported: F[AssignmentReport] =
-      (assignment, numbers.get)
-        .mapN((partitions, held) => AssignmentReport(partitions, held.flatMap((key, number) => topicPartition(key).map(_ -> number))))
+    /** The assignment the applied rebalances made, with the numbers they gave its partitions. Both change only here, together with the leases, so a
+      * partition is reported once this consumer can commit for it, and not before: the Java consumer already reports the partitions a rebalance
+      * assigns while its listener waits for this one to apply them.
+      */
+    private def reported(change: Set[TopicPartition] => Set[TopicPartition]): F[Unit] =
+      numbers.get.flatMap: held =>
+        val numbered = held.flatMap((key, number) => topicPartition(key).map(_ -> number))
+        assignments.update(current => AssignmentReport(change(current.assigned), numbered))
 
     /** Where the application starts the partitions just assigned. Where it fails, so does the record stream, and the partitions start where they
       * would.
@@ -847,9 +854,10 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
     private def starting(partitions: List[LeaseKey]): F[Vector[StartAt]] =
       startsFor(settings.startingOffsets, partitions.flatMap(topicPartition).toSet).handleErrorWith(error => failure.complete(error).as(Vector.empty))
 
-    private def assigned(partitions: List[LeaseKey]): F[Unit] =
-      client(driver.cooperative(client.handle)).flatMap(cooperative => leases.assign(partitions, replacing = !cooperative)) *>
-        hold.assign(partitions) *> numbers.update(held => held ++ partitions.map(key => key -> (held.getOrElse(key, 0L) + 1L)))
+    /** Leases and numbers the partitions just assigned, and tells whether they join the assignment or, under the eager protocol, replace it. */
+    private def assigned(partitions: List[LeaseKey]): F[Boolean] =
+      client(driver.cooperative(client.handle)).flatTap(cooperative => leases.assign(partitions, replacing = !cooperative)) <*
+        hold.assign(partitions) <* numbers.update(held => held ++ partitions.map(key => key -> (held.getOrElse(key, 0L) + 1L)))
 
     /** With rebalance-safe commits, waits for the records handed out of revoked partitions to be committed.
       *
@@ -907,15 +915,10 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
 
     private def sinceLastSeek(read: ReadRecord): F[Boolean] = seeks.made.get.map(_.getOrElse(leaseKeyOf(read.record), 0L) == read.sought)
 
-    override def assignment: F[Set[TopicPartition]] =
-      client(driver.assignment(client.handle)).flatMap: entries =>
-        F.delay:
-          entries.map: (topicValue, partitionValue) =>
-            val topic     = Topic.from(topicValue).fold(error => throw invalidBackendValue("assigned topic", topicValue, error), identity)
-            val partition =
-              Partition.from(partitionValue).fold(error => throw invalidBackendValue("assigned partition", partitionValue, error), identity)
-            TopicPartition(topic, partition)
-          .toSet
+    /** What the applied rebalances assigned, as `assignmentChanges` reports it, so the partitions named are the ones this consumer can commit for.
+      * Like every other call, it is refused once the consumer has closed.
+      */
+    override def assignment: F[Set[TopicPartition]] = client(assignments.get.map(_.assigned))
 
     override val assignmentChanges: Stream[F, Set[TopicPartition]] =
       assignments.discrete.map(_.assigned).changes.concurrently(Stream.exec(failure.get.flatMap(F.raiseError[Unit])))
