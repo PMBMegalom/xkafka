@@ -68,6 +68,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
@@ -107,14 +108,7 @@ jobs:
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka_mock.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/mklove/deps/dest/usr/include
-          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-librdkafka-library.sh', 'build.sbt') }}
-
-      - name: Cache the rocksdbjni jar
-        if: matrix.project == 'rootJS' || matrix.project == 'rootNative'
-        uses: actions/cache@v6
-        with:
-          path: target/rocksdb-10.10.1.1
-          key: rocksdbjni-e862cc37a22df8f1
+          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-2.16.0-e6b61de61d32-node24-9157319db8b6-${{ hashFiles('scripts/build-librdkafka-library.sh') }}
 
       - name: Check that workflows are up to date
         run: sbt githubWorkflowCheck
@@ -194,6 +188,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Download target directories (3, rootJS)
@@ -286,6 +281,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Submit Dependencies
@@ -355,12 +351,13 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
           lookup-only: true
 
       - name: Resolve the build's dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'
-        run: sbt +update streamsFixture/update docs/update scalafmtSbtCheck kernelJVM/scalaCompilerBridgeBinaryJar sbtCodegen/compile Test/managedSources rootJS/scalaJSLinkerImpl
+        run: sbt +update streamsFixture/update docs/update scalafmtSbtCheck kernelJVM/scalaCompilerBridgeBinaryJar sbtCodegen/compile Test/managedSources rootJS/scalaJSLinkerImpl clientJS/librdkafkaArchive
 
       - name: Save the build's dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'
@@ -370,6 +367,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
   npm-librdkafka:
@@ -412,6 +410,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
@@ -439,7 +438,7 @@ jobs:
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka_mock.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/mklove/deps/dest/usr/include
-          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-librdkafka-library.sh', 'build.sbt') }}
+          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-2.16.0-e6b61de61d32-node24-9157319db8b6-${{ hashFiles('scripts/build-librdkafka-library.sh') }}
 
       - name: Build this platform's library and load it through its npm package
         run: sbt 'clientJS/testOnly xkafka.LibrdkafkaPlatformSuite'
@@ -538,6 +537,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
@@ -565,13 +565,7 @@ jobs:
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka_mock.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/mklove/deps/dest/usr/include
-          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-librdkafka-library.sh', 'build.sbt') }}
-
-      - name: Cache the rocksdbjni jar
-        uses: actions/cache@v6
-        with:
-          path: target/rocksdb-10.10.1.1
-          key: rocksdbjni-e862cc37a22df8f1
+          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-2.16.0-e6b61de61d32-node24-9157319db8b6-${{ hashFiles('scripts/build-librdkafka-library.sh') }}
 
       - name: Install gdb
         if: runner.os == 'Linux'
@@ -676,6 +670,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
@@ -710,14 +705,7 @@ jobs:
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka_mock.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/mklove/deps/dest/usr/include
-          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-librdkafka-library.sh', 'build.sbt') }}
-
-      - name: Cache the rocksdbjni jar
-        if: matrix.platform != 'jvm'
-        uses: actions/cache@v6
-        with:
-          path: target/rocksdb-10.10.1.1
-          key: rocksdbjni-e862cc37a22df8f1
+          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-2.16.0-e6b61de61d32-node24-9157319db8b6-${{ hashFiles('scripts/build-librdkafka-library.sh') }}
 
       - name: Test the backend against Kafka, including TLS and SASL
         run: scripts/integration-test.sh ${{ matrix.platform }}
@@ -768,6 +756,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
@@ -802,14 +791,7 @@ jobs:
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka_mock.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/mklove/deps/dest/usr/include
-          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-librdkafka-library.sh', 'build.sbt') }}
-
-      - name: Cache the rocksdbjni jar
-        if: matrix.platform != 'jvm'
-        uses: actions/cache@v6
-        with:
-          path: target/rocksdb-10.10.1.1
-          key: rocksdbjni-e862cc37a22df8f1
+          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-2.16.0-e6b61de61d32-node24-9157319db8b6-${{ hashFiles('scripts/build-librdkafka-library.sh') }}
 
       - name: Test the streams engine against each supported Kafka release, beside Java Streams
         run: scripts/integration-test.sh --streams ${{ matrix.platform }}
@@ -858,6 +840,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
@@ -917,6 +900,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Generate classes from schema files in a build on sbt 1 and on sbt 2
@@ -958,6 +942,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Cache the librdkafka library build
@@ -978,7 +963,7 @@ jobs:
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/src/rdkafka_mock.h
             modules/client/js/target/librdkafka-musl-build-2.16.0/source/mklove/deps/dest/usr/include
-          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-librdkafka-library.sh', 'build.sbt') }}
+          key: librdkafka-library-${{ runner.os }}-${{ runner.arch }}-2.16.0-e6b61de61d32-node24-9157319db8b6-${{ hashFiles('scripts/build-librdkafka-library.sh') }}
 
       - name: Check the Scala.js library's asynchronous calls for leaks
         run: scripts/js-leak-check.sh
@@ -1020,6 +1005,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Setup Node.js
@@ -1087,6 +1073,7 @@ jobs:
             ~/.cache/coursier/v1
             ~/.sbt
             !~/.sbt/**/*.lock
+            target/downloads
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
 
       - name: Generate site
