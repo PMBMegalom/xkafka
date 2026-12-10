@@ -1121,6 +1121,40 @@ final class KafkaConformanceSuite extends CatsEffectSuite:
           .timeout(90.seconds)
       yield assert(outcome.isLeft, s"creating an existing topic should fail, got $outcome")
 
+  test(conformance("a created topic is served once creating it returns, so a producer writing to it at once loses nothing")):
+    withBroker: server =>
+      // Enough records that each partition has several batches in flight before the first is answered. A broker that has just started serves
+      // its first new topics quickly, so several are created in turn.
+      val count  = 20000
+      val topics = List.tabulate(4)(round => uniqueTopic(s"admin-served-$round"))
+
+      for
+        client   <- ClientSettings.from(NonEmptyList.one(server)).liftTo[IO]
+        settings <- producerSettings(server)
+        written  <-
+          PlatformKafkaClient().admin(client).use: admin =>
+            topics.traverse: topic =>
+              val write =
+                PlatformKafkaClient().producer(settings).use: producer =>
+                  Stream.range(0, count).chunkN(1000)
+                    .map(chunk => NonEmptyList.fromListUnsafe(chunk.toList.map(n => ProducerRecord(topic, Some(s"key-${n % 100}"), Some("value")))))
+                    .through(producer.pipe(64)).map(_.size).compile.foldMonoid
+              NewTopic.from(topic, partitions = 6, replicationFactor = 1).liftTo[IO].flatMap: newTopic =>
+                (admin.createTopics(NonEmptySet.one(newTopic)) *> write).guarantee(admin.deleteTopics(NonEmptySet.one(topic)).attempt.void)
+          .timeout(5.minutes)
+      yield assertEquals(written, List.fill(topics.size)(count))
+
+  test(conformance("awaiting a topic the cluster does not have fails, within the request timeout, as the topics not served")):
+    withBroker: server =>
+      val topic = uniqueTopic("admin-unserved")
+
+      for
+        client  <- ClientSettings.from(NonEmptyList.one(server)).liftTo[IO]
+        outcome <- PlatformKafkaClient().admin(client).use(_.awaitTopics(NonEmptySet.one(topic)).attempt).timeout(90.seconds)
+      yield outcome match
+        case Left(failure: KafkaException.TopicsNotServed) => assertEquals(failure.topics, Set(topic))
+        case other                                         => fail(s"awaiting a missing topic should fail as the topics not served, got $other")
+
   test(conformance("creating a topic with an invalid configuration fails")):
     withBroker: server =>
       val topic = uniqueTopic("admin-config")

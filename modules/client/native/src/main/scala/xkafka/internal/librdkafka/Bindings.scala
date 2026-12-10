@@ -356,6 +356,20 @@ private[xkafka] object Bindings:
       errorCode: Ptr[CInt]
   ): CInt = extern
 
+  @blocking
+  def xkafka_admin_list_offsets(
+      client: CVoidPtr,
+      topics: Ptr[CString],
+      partitions: Ptr[CInt],
+      count: CSize,
+      timeoutMs: CInt,
+      codes: Ptr[CInt],
+      offsets: Ptr[CLongLong],
+      error: CString,
+      errorSize: CSize,
+      errorCode: Ptr[CInt]
+  ): CInt = extern
+
   def xkafka_error_string(code: CInt): CString = extern
 
   @blocking

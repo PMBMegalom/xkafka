@@ -655,9 +655,35 @@ private[xkafka] final class NativeLibrdkafka[F[_]](using F: Sync[F]) extends Kaf
             errorCode
           )
         val answer =
-          if result != 0 then DeletedRecords.Refused(nativeError(error, errorCode), !errorCode)
-          else DeletedRecords.Answered(Vector.tabulate(cuts.size)(index => (codes(index), lowWatermarks(index))))
+          if result != 0 then OffsetAnswers.Refused(nativeError(error, errorCode), !errorCode)
+          else OffsetAnswers.Answered(Vector.tabulate(cuts.size)(index => (codes(index), lowWatermarks(index))))
         LibrdkafkaAnswers.deleted(cuts, answer, errorString)
+
+  override def latestOffsets(admin: Client, partitions: Vector[TopicPartition], timeoutMillis: Int): F[Vector[Either[KafkaException, Offset]]] =
+    F.blocking:
+      Zone.acquire: zone =>
+        given Zone             = zone
+        val (topics, numbers)  = partitionArrays(partitions)
+        val codes              = alloc[CInt](partitions.size)
+        val offsets            = alloc[CLongLong](partitions.size)
+        val (error, errorCode) = errorSlots
+        val result             =
+          Bindings.xkafka_admin_list_offsets(
+            admin,
+            topics,
+            numbers,
+            partitions.size.toUSize,
+            timeoutMillis,
+            codes,
+            offsets,
+            error,
+            ErrorBufferSize.toUSize,
+            errorCode
+          )
+        val answer =
+          if result != 0 then OffsetAnswers.Refused(nativeError(error, errorCode), !errorCode)
+          else OffsetAnswers.Answered(Vector.tabulate(partitions.size)(index => (codes(index), offsets(index))))
+        LibrdkafkaAnswers.latest(partitions, answer, errorString)
 
   override def describeTopicConfigs(admin: Client, topics: Vector[Topic], timeoutMillis: Int): F[Vector[Either[KafkaException, TopicConfiguration]]] =
     F.blocking:

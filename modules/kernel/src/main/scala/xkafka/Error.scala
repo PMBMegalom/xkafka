@@ -233,6 +233,14 @@ object KafkaException:
   final class StartingOffsetsTimedOut(val topicPartitions: Set[TopicPartition], val limit: FiniteDuration)
       extends KafkaException(s"the starting offsets of ${topicPartitions.size} partitions were not supplied within $limit")
 
+  /** Topics whose partitions were not all served by their leaders within the request timeout, with the failure that ended the wait.
+    *
+    * Creating topics or partitions fails with this only once they are created, so awaiting the topics again is the way to retry, not creating them
+    * again.
+    */
+  final class TopicsNotServed(val topics: Set[Topic], cause: Throwable)
+      extends KafkaException(s"${topics.size} topics are not yet served by the leaders of their partitions", cause)
+
   /** An operation the portable API cannot carry out with what it was given. */
   final class Unsupported(val detail: String) extends KafkaException(detail)
 

@@ -127,6 +127,8 @@ int xkafka_async_admin_create_partitions(rd_kafka_t *client, const char *topic, 
 int xkafka_async_admin_delete_records(rd_kafka_t *client, const char *const *topics, const int32_t *partitions, const int64_t *offsets,
                                       size_t count, int timeout_ms, int32_t *codes, int64_t *low_watermarks, ERROR_ARGUMENTS,
                                       int32_t *result, DONE_ARGUMENTS);
+int xkafka_async_admin_list_offsets(rd_kafka_t *client, const char *const *topics, const int32_t *partitions, size_t count, int timeout_ms,
+                                    int32_t *codes, int64_t *offsets, ERROR_ARGUMENTS, int32_t *result, DONE_ARGUMENTS);
 int xkafka_async_admin_describe_topic_configs(rd_kafka_t *client, const char *const *names, size_t count, int timeout_ms,
                                               ERROR_ARGUMENTS, void **result, DONE_ARGUMENTS);
 int xkafka_async_admin_describe_cluster(rd_kafka_t *client, int timeout_ms, ERROR_ARGUMENTS, void **result, DONE_ARGUMENTS);
@@ -596,6 +598,15 @@ int main(int argc, char **argv) {
         if (codes[0] != 0) {
                 fprintf(stderr, "deleting records reported code %d\n", codes[0]);
                 return 1;
+        }
+        {
+                int64_t latest = -1;
+
+                CALL(xkafka_async_admin_list_offsets, admin, topics, first_partition, 1, TIMEOUT_MS, codes, &latest, ERRORS, &result);
+                if (codes[0] != 0) {
+                        fprintf(stderr, "listing offsets reported code %d\n", codes[0]);
+                        return 1;
+                }
         }
         CALL(xkafka_async_admin_delete_topics, admin, topics, 1, TIMEOUT_MS, ERRORS, &result);
 

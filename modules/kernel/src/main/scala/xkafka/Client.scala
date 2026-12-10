@@ -1251,14 +1251,33 @@ final case class ConsumerGroupDescription(
 trait KafkaAdminClient[F[_]]:
   self =>
 
-  /** Creates each topic, failing if any of them cannot be created, including where it already exists. */
+  /** Creates each topic, failing if any of them cannot be created, including where it already exists, and completes once every partition of each one
+    * is served by its leader, as [[awaitTopics]] waits.
+    *
+    * The cluster takes a moment to start serving a new partition, and a producer writing to it before then can lose records. Waiting asks each
+    * partition's leader for its latest offset, so it needs permission to describe the topics as well as to create them. Where the wait fails, the
+    * call fails with `KafkaException.TopicsNotServed` and the topics exist, so retry with [[awaitTopics]].
+    */
   def createTopics(topics: NonEmptySet[NewTopic]): F[Unit]
 
   /** Deletes each topic, failing if any of them cannot be deleted, including where it does not exist. */
   def deleteTopics(topics: NonEmptySet[Topic]): F[Unit]
 
-  /** Grows the topic to `count` partitions in all, failing where it already has `count` or more. */
+  /** Grows the topic to `count` partitions in all, failing where it already has `count` or more, and completes once every partition of the topic is
+    * served by its leader, as [[awaitTopics]] waits.
+    *
+    * As with [[createTopics]], waiting needs permission to describe the topic, and where the wait fails, the call fails with
+    * `KafkaException.TopicsNotServed` once the partitions exist.
+    */
   def createPartitions(topic: Topic, count: Int): F[Unit]
+
+  /** Waits until every partition of each topic is served by its leader, which answers for the partition from then on.
+    *
+    * It asks each partition's leader for its latest offset until every one answers, within the request timeout, and fails with
+    * `KafkaException.TopicsNotServed` where they do not, carrying the failure that ended the wait: a timeout, a topic the cluster does not have, or
+    * no permission to describe the topics.
+    */
+  def awaitTopics(topics: NonEmptySet[Topic]): F[Unit]
 
   /** The cluster's id, its brokers, and its controller. */
   def describeCluster: F[ClusterDescription]
@@ -1362,6 +1381,8 @@ trait KafkaAdminClient[F[_]]:
       override def deleteTopics(topics: NonEmptySet[Topic]): G[Unit] = fk(self.deleteTopics(topics))
 
       override def createPartitions(topic: Topic, count: Int): G[Unit] = fk(self.createPartitions(topic, count))
+
+      override def awaitTopics(topics: NonEmptySet[Topic]): G[Unit] = fk(self.awaitTopics(topics))
 
       override def describeCluster: G[ClusterDescription] = fk(self.describeCluster)
 

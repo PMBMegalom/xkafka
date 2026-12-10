@@ -95,3 +95,20 @@ final class LibrdkafkaAnswersSuite extends munit.FunSuite:
       absent.left.toOption.collect { case failure: KafkaException.BackendFailure => failure.code }.flatten,
       Some(ErrorCode.UnknownTopicOrPartition)
     )
+
+  test("listing latest offsets where no partition has a leader yet, which librdkafka refuses as a whole, answers each partition as unknown"):
+    val partitions = Vector(0, 1).map(partition => TopicPartition(Topic.from("fresh").toOption.get, Partition.from(partition).toOption.get))
+    val noLeaders  = OffsetAnswers.Refused(new KafkaException.BackendFailure("No leaders found", Some(ErrorCode.Other(-156))), -156)
+    val answered   = OffsetAnswers.Answered(Vector((0, 7L), (6, -1L)))
+    def codes(answers: Vector[Either[KafkaException, Offset]]) =
+      answers.map(_.left.map { case failure: KafkaException.BackendFailure => failure.code; case _ => None })
+    assertEquals(codes(LibrdkafkaAnswers.latest(partitions, noLeaders, _ => "")), Vector.fill(2)(Left(Some(ErrorCode.UnknownTopicOrPartition))))
+    assertEquals(
+      codes(LibrdkafkaAnswers.latest(partitions, answered, _ => "")),
+      Vector(Right(Offset.from(7L).toOption.get), Left(Some(ErrorCode.NotLeaderOrFollower)))
+    )
+    val timedOut = OffsetAnswers.Refused(new KafkaException.BackendFailure("timed out", Some(ErrorCode.RequestTimedOut)), -185)
+    assertEquals(
+      intercept[KafkaException.BackendFailure](LibrdkafkaAnswers.latest(partitions, timedOut, _ => "")).code,
+      Some(ErrorCode.RequestTimedOut)
+    )

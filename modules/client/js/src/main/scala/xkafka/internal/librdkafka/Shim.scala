@@ -201,6 +201,11 @@ private[librdkafka] final class Shim(library: KoffiLibrary):
       "int xkafka_async_admin_delete_records(void *client, const char **topics, const int32_t *partitions, const int64_t *offsets, size_t count, " +
         s"int timeout_ms, int32_t *codes, int64_t *low_watermarks, $Error, int32_t *result, $Done)"
     )
+  val listOffsets =
+    f(
+      "int xkafka_async_admin_list_offsets(void *client, const char **topics, const int32_t *partitions, size_t count, int timeout_ms, " +
+        s"int32_t *codes, int64_t *offsets, $Error, int32_t *result, $Done)"
+    )
 
   val describeConfigs =
     f(s"int xkafka_async_admin_describe_topic_configs(void *client, const char **names, size_t count, int timeout_ms, $Error, void **result, $Done)")

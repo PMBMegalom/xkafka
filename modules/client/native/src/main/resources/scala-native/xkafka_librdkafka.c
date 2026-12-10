@@ -2068,6 +2068,58 @@ void *xkafka_admin_describe_topics(rd_kafka_t *client,
         return event;
 }
 
+/* Asks each partition's leader for its latest offset: codes[i] and offsets[i] hold the answer for the i-th partition, and a partition the
+ * result does not mention keeps XKAFKA_NO_ANSWER. The call fails only where the request as a whole did. */
+int xkafka_admin_list_offsets(rd_kafka_t *client,
+                              const char *const *topics,
+                              const int32_t *partitions,
+                              size_t count,
+                              int timeout_ms,
+                              int32_t *codes,
+                              int64_t *offsets,
+                              char *error,
+                              size_t error_size,
+                              int32_t *error_code) {
+        rd_kafka_AdminOptions_t *options =
+            xkafka_admin_options(client, RD_KAFKA_ADMIN_OP_LISTOFFSETS, timeout_ms, error, error_size, error_code);
+        rd_kafka_topic_partition_list_t *latest;
+        rd_kafka_queue_t *queue;
+        rd_kafka_event_t *event;
+        const rd_kafka_ListOffsetsResultInfo_t **answers;
+        size_t answered = 0, index, at;
+        int outcome = -1;
+
+        if (options == NULL)
+                return -1;
+        latest = rd_kafka_topic_partition_list_new((int)count);
+        for (index = 0; index < count; index++) {
+                rd_kafka_topic_partition_list_add(latest, topics[index], partitions[index])->offset = RD_KAFKA_OFFSET_SPEC_LATEST;
+                codes[index] = XKAFKA_NO_ANSWER;
+        }
+        queue = rd_kafka_queue_new(client);
+        /* librdkafka copies the partitions it is asked about, so they can go once the request is made. */
+        rd_kafka_ListOffsets(client, latest, options, queue);
+        rd_kafka_topic_partition_list_destroy(latest);
+        event = xkafka_admin_result(queue, timeout_ms, error, error_size, error_code);
+        if (event != NULL) {
+                answers = rd_kafka_ListOffsets_result_infos(rd_kafka_event_ListOffsets_result(event), &answered);
+                for (at = 0; at < answered; at++) {
+                        const rd_kafka_topic_partition_t *answer = rd_kafka_ListOffsetsResultInfo_topic_partition(answers[at]);
+                        for (index = 0; index < count; index++) {
+                                if (partitions[index] == answer->partition && strcmp(topics[index], answer->topic) == 0) {
+                                        codes[index] = answer->err;
+                                        offsets[index] = answer->offset;
+                                }
+                        }
+                }
+                rd_kafka_event_destroy(event);
+                outcome = 0;
+        }
+        rd_kafka_AdminOptions_destroy(options);
+        rd_kafka_queue_destroy(queue);
+        return outcome;
+}
+
 static const rd_kafka_TopicDescription_t *xkafka_topic(void *topics, size_t topic) {
         size_t count = 0;
         const rd_kafka_TopicDescription_t **described =

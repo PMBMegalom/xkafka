@@ -23,10 +23,13 @@ val program =
 ## What it does
 
 - `createTopics` creates each topic with the partitions, replication factor, and
-  configuration given, and fails if one already exists.
+  configuration given, and fails if one already exists. It returns once every
+  partition is ready to write to. See [Waiting for new partitions](#waiting-for-new-partitions).
 - `deleteTopics` deletes each topic, and fails if one does not exist.
 - `createPartitions` grows a topic to a new total partition count, and fails
-  if the topic already has that many or more.
+  if the topic already has that many or more. It too returns once every
+  partition is ready to write to.
+- `awaitTopics` waits until every partition of each topic is ready to write to.
 - `describeCluster` reports the cluster's id, its brokers, and its controller.
 - `describeTopics` reports each topic's id, its partitions, and where their replicas are. See [Cluster and topics](#cluster-and-topics).
 - `deleteRecords` deletes each partition's records below an offset. See [Deleting records](#deleting-records).
@@ -54,6 +57,37 @@ changed the cluster for the others.
 Creating, growing and deleting topics take a moment to reach every broker, so
 describing a topic right afterwards can still show the old state.
 @:@
+
+## Waiting for new partitions
+
+A new partition takes a moment to be ready, and a producer that writes to it
+before then can lose records. So `createTopics` and `createPartitions` return
+only once each partition's leader answers for it, which they find out by asking
+it for the partition's latest offset. That needs permission to describe the
+topics, as well as to create them or add partitions.
+
+Where the partitions are not all ready within the admin client's 30 second
+timeout, or the wait fails for another reason, such as having no permission to
+describe the topics, the call fails with `KafkaException.TopicsNotServed`. Its
+cause says why. The topics or partitions were created all the same, so trying
+the call again fails as they already exist; wait for them with `awaitTopics`
+instead:
+
+```scala mdoc:compile-only
+import cats.data.NonEmptySet
+import cats.effect.IO
+
+import xkafka.*
+
+// Creates the topic, and where it was created but is not ready yet, waits for it once more
+def create(admin: KafkaAdminClient[IO], newTopic: NewTopic): IO[Unit] =
+  admin.createTopics(NonEmptySet.one(newTopic)).recoverWith:
+    case _: KafkaException.TopicsNotServed => admin.awaitTopics(NonEmptySet.one(newTopic.topic))
+```
+
+`awaitTopics` also waits for topics something else created. It fails with
+`KafkaException.TopicsNotServed` in the same way, including for a topic the
+cluster does not have.
 
 ## Cluster and topics
 
