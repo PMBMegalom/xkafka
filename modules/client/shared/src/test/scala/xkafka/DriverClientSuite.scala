@@ -456,6 +456,11 @@ final class DriverClientSuite extends CatsEffectSuite:
           assertEquals(after, Set(eventsZero))
           assertEquals(now, Set(eventsZero))
 
+  test("a record polled as soon as its partition's assignment is applied is handed out only once the assignment reports the partition"):
+    FakeDriver(assignedRecord = Some(0L)).flatMap: fake =>
+      new DriverClient[IO](fake).consumer(consumerSettings, topics).use: consumer =>
+        (fake.assign *> consumer.records.take(1).compile.lastOrError *> consumer.assignment).map(assertEquals(_, Set(eventsZero)))
+
   test("a record from a poll a revocation interrupted is not handed out, and the next, read under the new assignment, is and can be recorded"):
     FakeDriver().flatMap: fake =>
       transactional(fake, consumerSettings): (producer, consumer) =>
@@ -945,7 +950,8 @@ final class DriverClientSuite extends CatsEffectSuite:
       beginGate: Option[(Deferred[IO, Unit], Deferred[IO, Unit])],
       abortFailures: Ref[IO, List[Throwable]],
       offsetCommitFailure: Option[Throwable],
-      assignGate: Ref[IO, Option[Deferred[IO, Unit]]]
+      assignGate: Ref[IO, Option[Deferred[IO, Unit]]],
+      assignedRecord: Option[Long]
   ) extends KafkaDriver[IO]:
     type Client        = String
     type Batch         = Int
@@ -1132,7 +1138,10 @@ final class DriverClientSuite extends CatsEffectSuite:
 
     override def applyRebalance(consumer: Client, event: Event, starts: Vector[StartAt]): IO[Unit] =
       if event == 9 then IO.raiseError(new RuntimeException("cannot apply"))
-      else starts.traverse_(started) *> record(if event == 1 then "assign" else if event == 3 then "resynchronise" else "unassign")
+      else
+        starts.traverse_(started) *> record(if event == 1 then "assign" else if event == 3 then "resynchronise" else "unassign") *>
+          // As the Java consumer returns the records its listener held back once the listener returns, before applying is done.
+          (if event == 1 then assignedRecord.traverse_(offset => deliver(offset) *> IO.sleep(100.millis)) else IO.unit)
 
     private def started(start: StartAt): IO[Unit] =
       record(s"start ${start.partition.topic.value}-${start.partition.partition.value} at ${start.offset} in epoch ${start.leaderEpoch}")
@@ -1269,7 +1278,8 @@ final class DriverClientSuite extends CatsEffectSuite:
         commitFailures: List[Throwable] = Nil,
         beginGate: Option[(Deferred[IO, Unit], Deferred[IO, Unit])] = None,
         abortFailures: List[Throwable] = Nil,
-        offsetCommitFailure: Option[Throwable] = None
+        offsetCommitFailure: Option[Throwable] = None,
+        assignedRecord: Option[Long] = None
     ): IO[FakeDriver] =
       (
         Ref.of[IO, Map[Int, Vector[EncodedRecord]]](Map.empty),
@@ -1302,6 +1312,7 @@ final class DriverClientSuite extends CatsEffectSuite:
           beginGate,
           aborts,
           offsetCommitFailure,
-          assignGate
+          assignGate,
+          assignedRecord
         )
       )

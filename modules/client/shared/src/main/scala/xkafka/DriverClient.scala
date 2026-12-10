@@ -904,7 +904,9 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
             case _ => assignments.get.map(_.assigned.toList.map(leaseKey)).flatMap(all => hold.lose(all) *> leases.revoke(all)) *>
                 leases.assign(Nil, replacing = true).as(_ => Set.empty)
         val applying = starts.get.flatMap(chosen => client(driver.applyRebalance(client.handle, taken.event, chosen)))
-        poll(leasing).guarantee(applying).flatMap(change => poll(reported(change)))
+        // Applied and reported holding the lock a poll holds, so no poll returns the records of an assignment before it is reported.
+        poll(leasing).attempt.onCancel(seeks.exclusive.lock.surround(applying)).flatMap: leased =>
+          seeks.exclusive.lock.surround(applying *> leased.liftTo[F].flatMap(reported))
 
     /** The assignment the applied rebalances made, with the numbers they gave its partitions. Both change only here, together with the leases, so a
       * partition is reported once this consumer can commit for it, and not before: the Java consumer already reports the partitions a rebalance
