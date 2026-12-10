@@ -53,3 +53,14 @@ final class PartitionTimeSuite extends FunSuite:
     assertEquals(PartitionTime.processors(java.util.Base64.getEncoder.encodeToString(metadata)), Map.empty)
     val held = java.nio.ByteBuffer.allocate(20).putLong(1L).putLong(2L).putInt(Int.MaxValue).array
     assertEquals(Held.decode(fs2.Chunk.array(held)), None)
+
+  test("a partition time is written with a store's close time as Java writes it, for any time"):
+    assertEquals(PartitionTime.encode(0L, Map("counts" -> 25000L)), "AgAAAAAAAAAAAAAAAQAAAAZjb3VudHMAAAAAAABhqA==")
+    assertEquals(PartitionTime.encode(42L, Map("counts" -> 25000L)), "AgAAAAAAAAAqAAAAAQAAAAZjb3VudHMAAAAAAABhqA==")
+    assertEquals(PartitionTime.encode(Long.MaxValue, Map("counts" -> 25000L)), "An//////////AAAAAQAAAAZjb3VudHMAAAAAAABhqA==")
+
+  test("every store's close time is read from what Java writes, and none from metadata without any, or from what is not base64"):
+    assertEquals(PartitionTime.processors("AgAAAAAAAAAqAAAAAgAAAAVzdG9yZQAAAAAAAAAHAAAABW90aGVyAAAAAAAAAAk="), Map("store" -> 7L, "other" -> 9L))
+    assertEquals(PartitionTime.decode("AgAAAAAAAAAqAAAAAgAAAAVzdG9yZQAAAAAAAAAHAAAABW90aGVyAAAAAAAAAAk="), Some(42L))
+    assertEquals(PartitionTime.processors("AgAAAAAAAAAq"), Map.empty)
+    assertEquals(PartitionTime.processors("not base64!"), Map.empty)
