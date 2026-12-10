@@ -344,16 +344,6 @@ private[xkafka] final class JsLibrdkafka[F[_]](using F: Async[F]) extends KafkaD
 
   override def cooperative(consumer: Client): F[Boolean] = direct(_.cooperative(consumer).asInstanceOf[Int] != 0)
 
-  override def assignment(consumer: Client): F[Vector[(String, Int)]] =
-    direct: shim =>
-      val error      = ErrorSlot()
-      val assignment = shim.assignment(consumer, error.message, ErrorBufferSize, error.code)
-      if assignment == null then throw error.failure
-
-      try Vector.tabulate(shim.assignmentCount(assignment).asInstanceOf[Double].toInt): index =>
-          shim.assignmentTopicAt(assignment, index).asInstanceOf[String] -> shim.assignmentPartitionAt(assignment, index).asInstanceOf[Int]
-      finally shim.assignmentDestroy(assignment): Unit
-
   override def commit(consumer: Client, offsets: Vector[(TopicPartition, OffsetAndMetadata)], timeoutMillis: Int): F[Unit] =
     F.defer:
       val (topics, partitions)              = partitionArrays(offsets.map(_._1))

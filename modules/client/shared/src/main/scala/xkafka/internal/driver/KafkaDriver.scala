@@ -145,8 +145,6 @@ private[xkafka] trait KafkaDriver[F[_]]:
 
   def cooperative(consumer: Client): F[Boolean]
 
-  def assignment(consumer: Client): F[Vector[(String, Int)]]
-
   def commit(consumer: Client, offsets: Vector[(TopicPartition, OffsetAndMetadata)], timeoutMillis: Int): F[Unit]
 
   def pause(consumer: Client, partitions: Vector[TopicPartition]): F[Unit]

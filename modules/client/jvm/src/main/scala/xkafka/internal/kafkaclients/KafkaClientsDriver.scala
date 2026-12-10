@@ -328,9 +328,6 @@ private[xkafka] final class KafkaClientsDriver[F[_]](clients: JavaClients)(using
   /** The listener hears a revocation before every assignment, whichever protocol the group uses, so an assignment only ever adds partitions. */
   override def cooperative(consumer: Client): F[Boolean] = F.pure(true)
 
-  override def assignment(consumer: Client): F[Vector[(String, Int)]] =
-    onConsumer(consumer)(_.assignment.asScala.toVector.map(value => value.topic -> value.partition))
-
   override def commit(consumer: Client, offsets: Vector[(TopicPartition, OffsetAndMetadata)], timeoutMillis: Int): F[Unit] =
     onConsumer(consumer)(_.commitSync(committedOffsets(offsets), Duration.ofMillis(timeoutMillis.toLong)))
 

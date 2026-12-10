@@ -415,19 +415,6 @@ private[xkafka] final class NativeLibrdkafka[F[_]](using F: Sync[F]) extends Kaf
 
   override def cooperative(consumer: Client): F[Boolean] = F.blocking(Bindings.xkafka_consumer_cooperative(consumer) != 0)
 
-  override def assignment(consumer: Client): F[Vector[(String, Int)]] =
-    F.blocking:
-      Zone.acquire: zone =>
-        given Zone             = zone
-        val (error, errorCode) = errorSlots
-        val assignment         = Bindings.xkafka_consumer_assignment(consumer, error, ErrorBufferSize.toUSize, errorCode)
-        if assignment == null then throw nativeError(error, errorCode)
-
-        try Vector.tabulate(Bindings.xkafka_assignment_count(assignment).toInt): index =>
-            fromCString(Bindings.xkafka_assignment_topic_at(assignment, index.toUSize)) ->
-              Bindings.xkafka_assignment_partition_at(assignment, index.toUSize)
-        finally Bindings.xkafka_assignment_destroy(assignment)
-
   override def commit(consumer: Client, offsets: Vector[(TopicPartition, OffsetAndMetadata)], timeoutMillis: Int): F[Unit] =
     F.blocking:
       Zone.acquire: zone =>

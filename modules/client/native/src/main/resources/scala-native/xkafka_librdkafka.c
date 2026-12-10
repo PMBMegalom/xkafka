@@ -1117,24 +1117,6 @@ xkafka_commit_list(rd_kafka_t *client,
         return native_offsets;
 }
 
-void *xkafka_consumer_assignment(rd_kafka_t *consumer,
-                                 char *error,
-                                 size_t error_size,
-                                 int32_t *error_code) {
-        rd_kafka_topic_partition_list_t *assignment = NULL;
-        rd_kafka_resp_err_t result = rd_kafka_assignment(consumer, &assignment);
-
-        if (result != RD_KAFKA_RESP_ERR_NO_ERROR) {
-                xkafka_set_error_at(error, error_size, error_code, rd_kafka_err2str(result), result);
-                return NULL;
-        }
-        return assignment;
-}
-
-void xkafka_assignment_destroy(void *assignment) {
-        rd_kafka_topic_partition_list_destroy(assignment);
-}
-
 size_t xkafka_assignment_count(const void *assignment) {
         return (size_t)((const rd_kafka_topic_partition_list_t *)assignment)->cnt;
 }
