@@ -26,9 +26,10 @@ import cats.effect.IO
 import cats.syntax.all.*
 import fs2.Chunk
 import munit.CatsEffectSuite
+import internal.streams.{Task, TaskInput, TaskState}
 
-/** The parts of a table grouped anew that do not need Java to compare with, on every platform: how a change is written, and which programs are
-  * refused.
+/** The parts of a table grouped anew that do not need Java to compare with, on every platform: how a change is written, what a task makes of changes,
+  * and which programs are refused.
   */
 final class GroupedTableSuite extends CatsEffectSuite:
   private val text = Serde.utf8[IO]
@@ -64,6 +65,31 @@ final class GroupedTableSuite extends CatsEffectSuite:
   test("a change whose byte saying if it is the latest is neither 0 nor 1 is refused, as Java's ChangedDeserializer refuses it"):
     def read(values: Int*) = changes.deserializer.deserialize(at, Headers.empty, Some(bytes(values*))).attempt
     List(read(97, 2, 3), read(97, 7, 4), read(2, 97, 98, 9, 5)).sequence.map(found => assert(found.forall(_.isLeft), found))
+
+  test("a record that is no change is refused, as Java's ChangedDeserializer refuses it"):
+    def bad(record: Option[Chunk[Byte]]) =
+      changes.deserializer.deserialize(at, Headers.empty, record).attempt.map(result => assert(result.isLeft, result))
+    bad(None) *> bad(Some(Chunk.empty)) *> bad(Some(bytes(6))) *> bad(Some(bytes(-1))) *> bad(Some(bytes(3))) *> bad(Some(bytes(4))) *>
+      bad(Some(bytes(5))) *> bad(Some(bytes(2))) *> bad(Some(bytes(100, 2))) *> bad(Some(bytes(1, 2))) *>
+      bad(Some(bytes(-128, -128, -128, -128, -128, 2))) *> bad(Some(bytes(-128, -128, -128, -128, -128, 0, 97, 2)))
+
+  test("a change with neither value is written as none, so no record is written for a group of a value its serializer writes as none"):
+    // Text written as none where it is empty.
+    val maybe =
+      Serde(
+        Serializer
+          .instance[IO, String]((read, headers, value) => if value.isEmpty then IO.pure(None) else text.serializer.serialize(read, headers, value)),
+        text.deserializer
+      )
+    val tasks =
+      Topology.of(
+        KTable(Named("users"), topic("in"), text, text, Store("users"))
+          .groupBy(Repartition("g"), text, maybe)((_, v) => (v.takeWhile(_ != ':'), v.dropWhile(_ != ':').drop(1)))
+          .count(Named("counted"), Store("kept")).consumer
+      ).orFail.subtopologies
+    val input = TaskInput(Some(Chunk.array("a".getBytes)), Some(Chunk.array("x:".getBytes)), 1000L, Headers.empty, "in")
+    Task[IO]("app", tasks.head, 0).process(TaskState.empty, input, 0L)
+      .map((_, written) => assertEquals(written.filter(_.topic.value.endsWith("-repartition")), Vector.empty))
 
   test("a value staying in its group is one change, and one moving leaves its group before it joins the next, its new pair made first"):
     def select(seen: scala.collection.mutable.ListBuffer[String])(unused: String, value: String) =
