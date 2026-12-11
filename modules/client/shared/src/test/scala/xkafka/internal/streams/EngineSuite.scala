@@ -48,6 +48,14 @@ import xkafka.streams.{
 final class EngineSuite extends CatsEffectSuite:
   import EngineSuite.*
 
+  test(
+    "the engine's defaults are Java Streams' own: commits every 30 seconds, or 100 ms exactly once, purges every 30 seconds, and cleans up after 10 minutes"
+  ):
+    assertEquals(Engine.commitInterval(xkafka.streams.ProcessingGuarantee.AtLeastOnce), 30.seconds)
+    assertEquals(Engine.commitInterval(xkafka.streams.ProcessingGuarantee.ExactlyOnce), 100.millis)
+    assertEquals(Engine.PurgeInterval, 30.seconds)
+    assertEquals(Engine.StateCleanupDelay, 10.minutes)
+
   test("assigned tasks start where the group committed them, or at the start of their partitions, with their stores restored"):
     val fetched =
       OffsetFetchRequest.Answer(List(Fetched("in", 0, 5L, 3, Some(PartitionTime.encode(1234L)), 0), Fetched("in", 1, -1L, -1, None, 0)), 0)

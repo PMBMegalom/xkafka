@@ -76,6 +76,16 @@ final class WindowsSuite extends CatsEffectSuite:
     )
     assert(Topology.of(windowed(TimeWindows.hopping(10.seconds, advance = 10.seconds, grace = 0.seconds))).isRight)
 
+  test("a session key is written as Java's session serde writes it, its key, end and start, and read back"):
+    val serde   = Windowed.sessionSerde(text)
+    val written = Chunk.array(Array[Byte](107, 101, 121, 0, 0, 0, 0, 0, 0, -81, -56, 0, 0, 0, 0, 0, 0, 117, 48))
+    for
+      bytes <- serde.serializer.serialize(topic, Headers.empty, Windowed("key", Window(30000L, 45000L)))
+      read  <- serde.deserializer.deserialize(topic, Headers.empty, Some(written))
+    yield
+      assertEquals(bytes, Some(written))
+      assertEquals(read, Windowed("key", Window(30000L, 45000L)))
+
   test("a windowed key is written as its key and its window's start, and read back with the end its size gives"):
     val serde   = Windowed.timeSerde(text, 10.seconds)
     val written = Chunk.array("k".getBytes) ++ Chunk.array(Array[Byte](0, 0, 0, 0, 0, 0, 0x27, 0x10))

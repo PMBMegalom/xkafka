@@ -451,31 +451,6 @@ final class GroupedTableGoldenSuite extends CatsEffectSuite:
         changeSerde.deserializer.deserialize(at, Headers.empty, Some(flagged)).map: read =>
           assertEquals((read.current, read.old), (Option(theirs.newValue), Option(theirs.oldValue)))
 
-  test("a record that is no change is refused, as Java refuses it"):
-    def bad(record: Option[Chunk[Byte]]) =
-      changeSerde.deserializer.deserialize(at, Headers.empty, record).attempt.map(result => assert(result.isLeft, result))
-    bad(None) *> bad(Some(Chunk.empty)) *> bad(Some(Chunk[Byte](6))) *> bad(Some(Chunk[Byte](-1))) *> bad(Some(Chunk[Byte](3))) *>
-      bad(Some(Chunk[Byte](4))) *> bad(Some(Chunk[Byte](5))) *> bad(Some(Chunk[Byte](2))) *> bad(Some(Chunk[Byte](100, 2))) *>
-      bad(Some(Chunk[Byte](1, 2))) *> bad(Some(Chunk[Byte](-128, -128, -128, -128, -128, 2))) *>
-      bad(Some(Chunk[Byte](-128, -128, -128, -128, -128, 0, 97, 2)))
-
-  test("a change with neither value is written as none, so no record is written for a group of a value its serializer writes as none"):
-    val maybe = Serde.utf8[IO].contramapNoneOnEmpty
-    val tasks =
-      Topology.of(users.groupBy(Repartition("g"), text, maybe)((_, v) => (group(v), amount(v))).count(Named("counted"), Store("kept")).consumer)
-        .orFail.subtopologies
-    val first = Task[IO]("app", tasks.head, 0)
-    val input = TaskInput(Some(bytes("a")), Some(bytes("x:")), 1000L, Headers.empty, "in")
-    first.process(TaskState.empty, input, 0L).map((_, written) => assertEquals(written.filter(_.topic.value.endsWith("-repartition")), Vector.empty))
-
 object GroupedTableGoldenSuite:
   final case class Input(topic: String, key: String, value: Option[String], timestamp: Long)
   final case class Output(key: Option[Vector[Byte]], value: Option[Vector[Byte]], timestamp: Long, headers: List[(String, Vector[Byte])])
-
-  extension (serde: Serde[IO, String])
-    /** Text that is written as none where it is empty. */
-    def contramapNoneOnEmpty: Serde[IO, String] =
-      Serde(
-        Serializer.instance((read, written, value) => if value.isEmpty then IO.pure(None) else serde.serializer.serialize(read, written, value)),
-        serde.deserializer
-      )

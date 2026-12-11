@@ -161,3 +161,28 @@ final class CogroupSuite extends CatsEffectSuite:
 
   test("the types say a cogroup's groups share a key, and a program's groups cannot go into a flow's"):
     compileErrors("""two.cogroup(KStream(Named("c"), topic("c"), Serde.long[IO], text).groupByKey(Serde.long[IO], text))((_, v, t) => t)""").nonEmpty
+
+  private def rekeyed(name: String) = KStream(Named(name), topic(name), text, text).groupBy(Repartition(s"$name-r"), text, text)((_, v) => v)
+
+  private def toOut(cogrouped: CogroupedKStream[IO, String, String, Pipeline[IO]]) =
+    cogrouped.aggregate(Named("co"), Store("kept"), text)("s").toStream(Named("c")).to(Named("w"), topic("out"), text, text)
+
+  private def subtopologies(pipeline: Pipeline[IO]) = Topology.of(pipeline).orFail.subtopologies
+
+  test("groups through repartition topics copartition the topics that meet, each in the sub-topology that folds them"):
+    def groupOf(pipeline: Pipeline[IO]) = subtopologies(pipeline).map(_.copartitioned.map(_.map(Task.topicOf("app", _))))
+    assertEquals(groupOf(toOut(rekeyed("a").cogroup(add).cogroup(group("b"))(mul))), List(Nil, List(List("app-a-r-repartition", "b"))))
+    assertEquals(groupOf(toOut(group("a").cogroup(add).cogroup(rekeyed("b"))(mul))), List(List(List("a", "app-b-r-repartition")), Nil))
+    assertEquals(
+      groupOf(toOut(rekeyed("a").cogroup(add).cogroup(rekeyed("b"))(mul))),
+      List(Nil, Nil, List(List("app-a-r-repartition", "app-b-r-repartition")))
+    )
+
+  test("what Java cannot start is noted once, with the topics that meet, and nothing else is"):
+    def noted(pipeline: Pipeline[IO]) =
+      (subtopologies(pipeline).flatMap(_.unstartable.map(_.map(Task.topicOf("app", _)))), subtopologies(pipeline).flatMap(_.buildOrdered))
+    assertEquals(noted(toOut(rekeyed("a").cogroup(add).cogroup(rekeyed("b"))(mul))), (List(List("app-a-r-repartition", "app-b-r-repartition")), Nil))
+    assertEquals(noted(toOut(rekeyed("a").cogroup(add).cogroup(group("b"))(mul))), (List(List("app-a-r-repartition", "b")), Nil))
+    assertEquals(noted(toOut(group("a").cogroup(add).cogroup(rekeyed("b"))(mul))), (List(List("a", "app-b-r-repartition")), Nil))
+    assertEquals(noted(toOut(two)), (Nil, Nil))
+    assertEquals(noted(toOut(rekeyed("a").cogroup(add))), (Nil, Nil))

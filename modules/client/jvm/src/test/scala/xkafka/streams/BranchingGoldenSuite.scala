@@ -435,11 +435,3 @@ final class BranchingGoldenSuite extends FunSuite:
             .branch((_, v) => v.startsWith("b"), Branched.as("b")).noDefaultBranch()
         branches.get("route-a").merge(branches.get("route-b"), JavaNamed.as("back")).to("out", written("write"))
     )
-
-  test("a merge of a stream and a repartition of another, as Java numbers it, says it depends on what the program builds first"):
-    val topology =
-      Topology.of(
-        read("b").merge(Named("m"), read("a").selectKey(Named("sk"))((_, v) => v).repartition(Repartition("r"), text, text))
-          .to(Named("write"), topic("out"), text, text)
-      ).orFail
-    assertEquals(topology.subtopologies.flatMap(_.buildOrdered), List(List(Source.Input(topic("b")), Source.Repartitioned(Repartition("r")))))

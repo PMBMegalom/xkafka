@@ -542,11 +542,7 @@ final class CogroupGoldenSuite extends CatsEffectSuite:
     val refused = intercept[java.lang.reflect.InvocationTargetException](JavaStreams.prepared("app")(build))
     assertEquals(refused.getCause.getMessage, "Not all copartition groups were converted to broker topology")
 
-  private def groupOf(pipeline: Pipeline[IO]): List[List[List[String]]] =
-    val topology = Topology.of(pipeline).orFail
-    topology.subtopologies.map(_.copartitioned.map(_.map(Task.topicOf("app", _))))
-
-  test("groups through repartition topics are numbered as Java describes them, and copartition the topics that meet, where Java cannot start"):
+  test("groups through repartition topics are numbered as Java describes them, where Java cannot start"):
     val left                             = tableToOut(aggregated(moved("a").cogroup(tagged).cogroup(plain("b"))(marked)))
     val right                            = tableToOut(aggregated(plain("a").cogroup(tagged).cogroup(moved("b"))(marked)))
     val both                             = tableToOut(aggregated(moved("a").cogroup(tagged).cogroup(moved("b"))(marked)))
@@ -560,22 +556,6 @@ final class CogroupGoldenSuite extends CatsEffectSuite:
     assertEquals(Topology.of(left).orFail.describe.toString, describedByJava(javaLeft))
     assertEquals(Topology.of(right).orFail.describe.toString, describedByJava(javaRight))
     assertEquals(Topology.of(both).orFail.describe.toString, describedByJava(javaBoth))
-    assertEquals(groupOf(left), List(Nil, List(List("app-a-r-repartition", "b"))))
-    assertEquals(groupOf(right), List(List(List("a", "app-b-r-repartition")), Nil))
-    assertEquals(groupOf(both), List(Nil, Nil, List(List("app-a-r-repartition", "app-b-r-repartition"))))
-
-  test("what Java cannot start is noted once, with the topics that meet, and nothing else is"):
-    def noted(pipeline: Pipeline[IO]) =
-      val subtopologies = Topology.of(pipeline).orFail.subtopologies
-      (subtopologies.flatMap(_.unstartable.map(_.map(Task.topicOf("app", _)))), subtopologies.flatMap(_.buildOrdered))
-    assertEquals(
-      noted(tableToOut(aggregated(moved("a").cogroup(tagged).cogroup(moved("b"))(marked)))),
-      (List(List("app-a-r-repartition", "app-b-r-repartition")), Nil)
-    )
-    assertEquals(noted(tableToOut(aggregated(moved("a").cogroup(tagged).cogroup(plain("b"))(marked)))), (List(List("app-a-r-repartition", "b")), Nil))
-    assertEquals(noted(tableToOut(aggregated(plain("a").cogroup(tagged).cogroup(moved("b"))(marked)))), (List(List("a", "app-b-r-repartition")), Nil))
-    assertEquals(noted(tableToOut(aggregated(two))), (Nil, Nil))
-    assertEquals(noted(tableToOut(aggregated(moved("a").cogroup(tagged)))), (Nil, Nil))
 
 object CogroupGoldenSuite:
   final case class Input(topic: String, key: String, value: Option[String], timestamp: Long)

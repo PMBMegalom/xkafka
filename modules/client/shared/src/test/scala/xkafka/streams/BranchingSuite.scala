@@ -333,3 +333,11 @@ final class BranchingSuite extends CatsEffectSuite:
     val named         = Flow.asRead[IO, String, String].print(Named("shown"))
     val after         = Flow.asRead[IO, String, String].filter(Named("kept"))((_, _) => true).print(Named("shown-after"))
     assert(Topology.of(read("in").into(named, after)).isRight)
+
+  test("a merge of a stream and a repartition of another, as Java numbers it, says it depends on what the program builds first"):
+    val topology =
+      Topology.of(
+        read("b").merge(Named("m"), read("a").selectKey(Named("sk"))((_, v) => v).repartition(Repartition("r"), text, text))
+          .to(Named("write"), topic("out"), text, text)
+      ).orFail
+    assertEquals(topology.subtopologies.flatMap(_.buildOrdered), List(List(Source.Input(topic("b")), Source.Repartitioned(Repartition("r")))))
