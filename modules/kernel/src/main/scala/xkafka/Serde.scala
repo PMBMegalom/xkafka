@@ -39,11 +39,17 @@ trait Serializer[F[_], -A]:
     */
   private[xkafka] def partitionedBy(topic: Topic, headers: Headers, value: A): Option[F[Option[Chunk[Byte]]]] = None
 
+  /** How it writes a value where it does so without an effect, as this library's own serializers do, so that a batch of records can be written in one
+    * step; a serializer whose `serialize` has an effect has none.
+    */
+  private[xkafka] def pureSerialize: Option[(Topic, Headers, A) => Option[Chunk[Byte]]] = None
+
   final def mapK[G[_]](fk: FunctionK[F, G]): Serializer[G, A] =
     new Serializer[G, A]:
       override def serialize(topic: Topic, headers: Headers, value: A): G[Option[Chunk[Byte]]] = fk(self.serialize(topic, headers, value))
       override private[xkafka] def partitionedBy(topic: Topic, headers: Headers, value: A): Option[G[Option[Chunk[Byte]]]] =
         self.partitionedBy(topic, headers, value).map(fk(_))
+      override private[xkafka] def pureSerialize: Option[(Topic, Headers, A) => Option[Chunk[Byte]]] = self.pureSerialize
 
   final def option(using F: Applicative[F]): Serializer[F, Option[A]] =
     new Serializer[F, Option[A]]:
@@ -51,12 +57,16 @@ trait Serializer[F[_], -A]:
         value.fold(F.pure(None))(self.serialize(topic, headers, _))
       override private[xkafka] def partitionedBy(topic: Topic, headers: Headers, value: Option[A]): Option[F[Option[Chunk[Byte]]]] =
         value.flatMap(self.partitionedBy(topic, headers, _))
+      override private[xkafka] def pureSerialize: Option[(Topic, Headers, Option[A]) => Option[Chunk[Byte]]] =
+        self.pureSerialize.map(write => (topic, headers, value) => value.flatMap(write(topic, headers, _)))
 
   final def contramap[B](f: B => A): Serializer[F, B] =
     new Serializer[F, B]:
       override def serialize(topic: Topic, headers: Headers, value: B): F[Option[Chunk[Byte]]] = self.serialize(topic, headers, f(value))
       override private[xkafka] def partitionedBy(topic: Topic, headers: Headers, value: B): Option[F[Option[Chunk[Byte]]]] =
         self.partitionedBy(topic, headers, f(value))
+      override private[xkafka] def pureSerialize: Option[(Topic, Headers, B) => Option[Chunk[Byte]]] =
+        self.pureSerialize.map(write => (topic, headers, value) => write(topic, headers, f(value)))
 
 object Serializer:
   given [F[_]]: Contravariant[[A] =>> Serializer[F, A]] with
@@ -71,9 +81,15 @@ object Serializer:
     new Serializer[F, A]:
       override def serialize(topic: Topic, headers: Headers, value: A): F[Option[Chunk[Byte]]] = f(topic, headers, value)
 
-  def const[F[_]: Applicative, A](bytes: Option[Chunk[Byte]]): Serializer[F, A] = instance((_, _, _) => Applicative[F].pure(bytes))
+  def const[F[_]: Applicative, A](bytes: Option[Chunk[Byte]]): Serializer[F, A] = pure((_, _, _) => bytes)
 
-  def bytes[F[_]: Applicative]: Serializer[F, Chunk[Byte]] = instance((_, _, value) => Applicative[F].pure(Some(value)))
+  def bytes[F[_]: Applicative]: Serializer[F, Chunk[Byte]] = pure((_, _, value) => Some(value))
+
+  /** A serializer that writes without an effect. */
+  private def pure[F[_], A](write: (Topic, Headers, A) => Option[Chunk[Byte]])(using F: Applicative[F]): Serializer[F, A] =
+    new Serializer[F, A]:
+      override def serialize(topic: Topic, headers: Headers, value: A): F[Option[Chunk[Byte]]]       = F.pure(write(topic, headers, value))
+      override private[xkafka] def pureSerialize: Option[(Topic, Headers, A) => Option[Chunk[Byte]]] = Some(write)
 
   def utf8[F[_]: Applicative]: Serializer[F, String] = bytes[F].contramap(value => Chunk.array(value.getBytes(StandardCharsets.UTF_8)))
 

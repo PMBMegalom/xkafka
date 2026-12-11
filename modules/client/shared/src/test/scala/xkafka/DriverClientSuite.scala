@@ -237,6 +237,33 @@ final class DriverClientSuite extends CatsEffectSuite:
       assert(written.left.exists(_.isInstanceOf[IllegalArgumentException]), written)
       assertEquals(enqueued, Vector.empty, "nothing reached the driver")
 
+  test("records are refused alike whether their serializers have an effect or not, the first refused deciding, and none reaches the client"):
+    // Serializing through an effect of its own, which the producer cannot write a batch at once with.
+    val effectful = Serializer.instance[IO, String]((topic, headers, value) => Serializer.utf8[IO].serialize(topic, headers, value))
+    val settings  = List(producerSettings, ProducerSettings.from(client, effectful, effectful).toOption.get)
+    val records   =
+      NonEmptyList.of(
+        ProducerRecord(events, "k", "a"),
+        ProducerRecord(events, "k", "b").copy(headers = Headers(Header("trace\u0000id", None))),
+        ProducerRecord(events, "k", "c").copy(timestamp = Some(Timestamp.fromEpochMillis(-1L)))
+      )
+    settings.traverse: settings =>
+      FakeDriver().flatMap: fake =>
+        (new DriverClient[IO](fake).producer(settings).use(_.produce(records).attempt), fake.enqueued).tupled
+    .map: outcomes =>
+      outcomes.foreach: (written, enqueued) =>
+        assertEquals(written.void.leftMap(_.getMessage), Left("a header name cannot hold the character NUL, was 'trace\\u0000id'"))
+        assertEquals(enqueued, Vector.empty)
+
+  test("a serializer that throws fails the produce, which does not throw itself"):
+    val throwing = Serializer.utf8[IO].contramap[String](value => if value == "bad" then throw new IllegalStateException("bad") else value)
+    val settings = ProducerSettings.from(client, Serializer.utf8[IO], throwing).toOption.get
+    FakeDriver().flatMap: fake =>
+      new DriverClient[IO](fake).producer(settings).use: producer =>
+        IO(producer.produce(values("a", "bad"))).attempt.flatMap: made =>
+          assert(made.isRight, made)
+          made.toOption.get.attempt.map(produced => assertEquals(produced.void.leftMap(_.getMessage), Left("bad")))
+
   test("records waiting in a partition's stream when it seeks are not handed out after the seek, as no record fetched before it is"):
     FakeDriver().flatMap: fake =>
       new DriverClient[IO](fake).consumer(consumerSettings, topics).use: consumer =>

@@ -50,6 +50,23 @@ final class SerdeSuite extends FunSuite:
     assertEquals(by(windowed.option, None), None)
     assertEquals(by(Serializer.utf8[ThrowableOr], "k"), None)
 
+  test("this library's serializers write as they serialize, without an effect, through mapK, contramap and option; instance's have one"):
+    def same[A](serializer: Serializer[ThrowableOr, A], value: A) =
+      assertEquals(
+        serializer.pureSerialize.map(write => write(topic, Headers.empty, value)),
+        serializer.serialize(topic, Headers.empty, value).toOption
+      )
+    val utf8 = Serializer.utf8[ThrowableOr]
+    same(Serializer.bytes[ThrowableOr], Chunk.array(Array[Byte](1, 2)))
+    same(Serializer.const[ThrowableOr, Int](bytes), 1)
+    same(utf8, "abc")
+    same(Serde.long[ThrowableOr].serializer, 42L)
+    same(utf8.mapK(FunctionK.id[ThrowableOr]), "abc")
+    same(utf8.contramap[Int](_.toString), 42)
+    same(utf8.option, Some("abc"))
+    same(utf8.option, None)
+    assertEquals(Serializer.instance[ThrowableOr, String]((topic, headers, value) => utf8.serialize(topic, headers, value)).pureSerialize, None)
+
   test("Serializer is contravariant in its input"):
     val serializer = Serializer.instance[Option, Int]((_, _, value) => Some(Some(Chunk.singleton(value.toByte))))
     val strings    = Contravariant[[A] =>> Serializer[Option, A]].contramap(serializer)((value: String) => value.length)

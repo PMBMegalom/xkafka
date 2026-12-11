@@ -538,23 +538,26 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
   /** Refuses times before 1970, which Kafka cannot hold: the Java client refuses them, and librdkafka would take -1 and -2 for the latest and
     * earliest offsets.
     */
-  private def before1970(times: List[Timestamp]): F[Unit] =
-    times.find(_.epochMillis < 0L).traverse_(time => F.raiseError(new IllegalArgumentException(s"Kafka holds no time before 1970, was $time")))
+  private def before1970(times: List[Timestamp]): F[Unit] = earlierThan1970(times).traverse_(F.raiseError)
 
-  /** Refuses a record's time of 1970-01-01T00:00:00Z itself, which librdkafka takes for none and writes as the time it sends the record at, so no
-    * backend writes a time another would write otherwise. The streams engine's producers write it, as the time a record of their input carried.
+  private def earlierThan1970(times: List[Timestamp]): Option[IllegalArgumentException] =
+    times.find(_.epochMillis < 0L).map(time => new IllegalArgumentException(s"Kafka holds no time before 1970, was $time"))
+
+  /** Why a record cannot be written as it is, checked before it is serialized: a time before 1970; a time of 1970-01-01T00:00:00Z itself, which
+    * librdkafka takes for none and writes as the time it sends the record at, so no backend writes a time another would write otherwise, though the
+    * streams engine's producers write it, as the time a record of their input carried; or a header name holding NUL, since librdkafka gives names
+    * back only up to it.
     */
-  private def atEpoch(time: Option[Timestamp]): F[Unit] =
-    time.filter(_.epochMillis == 0L && !forStreams).traverse_ : at =>
-      F.raiseError(new IllegalArgumentException(s"a record's time must be after 1970-01-01T00:00:00Z, was $at"))
-
-  /** Refuses a header name holding NUL, since librdkafka gives names back only up to it, so no backend writes one. */
-  private def nulInHeaderName(headers: Headers): F[Unit] =
-    F.defer:
-      headers.values.find(_.key.contains('\u0000')).traverse_ : header =>
+  private def refusal(time: Option[Timestamp], headers: Headers): Option[IllegalArgumentException] =
+    def atEpoch =
+      time.filter(_.epochMillis == 0L && !forStreams)
+        .map(at => new IllegalArgumentException(s"a record's time must be after 1970-01-01T00:00:00Z, was $at"))
+    def nulInName =
+      headers.values.find(_.key.contains('\u0000')).map: header =>
         // Written out char by char, and only once refused: String.replace of a NUL throws on Scala Native on Linux, as CI found.
         val shown = header.key.flatMap(char => if char == '\u0000' then "\\u0000" else char.toString)
-        F.raiseError(new IllegalArgumentException(s"a header name cannot hold the character NUL, was '$shown'"))
+        new IllegalArgumentException(s"a header name cannot hold the character NUL, was '$shown'")
+    earlierThan1970(time.toList).orElse(atEpoch).orElse(nulInName)
 
   /** Asks again after a failure the broker may get over, waiting 100 ms and twice as long each time up to a second, as the Java consumer does. */
   private def untilAnswered[A](request: F[A], attempt: Int): F[A] =
@@ -680,7 +683,7 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
       * found no room for are reported as timed out.
       */
     private def send(records: NonEmptyList[ProducerRecord[K, V]]): F[(Option[Throwable], F[Vector[Either[KafkaException, RecordMetadata]]])] =
-      records.traverse(encodeRecord).flatMap: encoded =>
+      encodeAll(records).flatMap: encoded =>
         F.uncancelable: poll =>
           for
             batch  <- client(driver.batch(encoded.size))
@@ -744,8 +747,31 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
         F.bracket(deliveries.waiting.update(_ + 1))(_ => F.race(delivered, failed).void)(_ => deliveries.waiting.update(_ - 1))
       else client(driver.awaitDeliveries(batch, DeliveryPollTimeoutMillis)).flatMap(pending => if pending == 0 then F.unit else awaitDelivery(batch))
 
+    /** How the serializers write without an effect, where both do. */
+    private val pureSerializers = (settings.keySerializer.pureSerialize, settings.valueSerializer.pureSerialize).tupled
+
+    /** The records encoded in order, failing with the first that cannot be. Where both serializers write without an effect, as this library's own do,
+      * the whole batch is encoded in one step instead of a few for each record.
+      */
+    private def encodeAll(records: NonEmptyList[ProducerRecord[K, V]]): F[NonEmptyList[EncodedRecord]] =
+      pureSerializers.fold(records.traverse(encodeRecord)): (keyOf, valueOf) =>
+        F.delay:
+          records.map: record =>
+            refusal(record.timestamp, record.headers) match
+              case Some(refused) => throw refused
+              case None          =>
+                val (topic, headers) = (record.topic, record.headers)
+                EncodedRecord(
+                  topic,
+                  record.partition,
+                  record.timestamp,
+                  headers,
+                  keyOf(topic, headers, record.key),
+                  valueOf(topic, headers, record.value)
+                )
+
     private def encodeRecord(record: ProducerRecord[K, V]): F[EncodedRecord] =
-      before1970(record.timestamp.toList) *> atEpoch(record.timestamp) *> nulInHeaderName(record.headers) *>
+      F.defer(refusal(record.timestamp, record.headers).fold(F.unit)(F.raiseError)) *>
         (
           settings.keySerializer.serialize(record.topic, record.headers, record.key),
           settings.valueSerializer.serialize(record.topic, record.headers, record.value)
