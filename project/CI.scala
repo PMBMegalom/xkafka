@@ -96,7 +96,9 @@ object CI {
         "Test/managedSources",
         "rootJS/scalaJSLinkerImpl",
         "clientJS/librdkafkaArchive",
-        "mimaPreviousClassfiles"
+        "mimaPreviousClassfiles",
+        // The plugin's build for sbt 2 compares with its own previous releases, which only its Scala 3 build fetches.
+        "+sbtCodegen/mimaPreviousClassfiles"
       )
 
     val dependencyCacheId = "dependency-cache"
