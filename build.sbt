@@ -52,6 +52,7 @@ val munitScalacheckVersion = "1.3.1"
 val catsLawsVersion        = "2.13.0"
 val disciplineMunitVersion = "2.0.0"
 val slf4jVersion           = "2.0.20"
+val sbt2Version            = "2.1.2" // The newest sbt 2, which the plugin's scripted builds run on beside this build's own sbt
 
 // The native libraries the JavaScript and Native backends build, from the releases pinned above; project/Librdkafka.scala and project/Rocksdb.scala
 // build them and their npm packages.
@@ -59,7 +60,7 @@ val librdkafka = Librdkafka(librdkafkaVersion, librdkafkaSha256)
 val rocksdb    = Rocksdb(rocksdbVersion, rocksdbSha256)
 
 // The GitHub Actions workflow; project/CI.scala builds it.
-CI.settings(librdkafka, nodeVersion, client.js)
+CI.settings(librdkafka, nodeVersion, sbt2Version, client.js)
 
 // Each Native link holds its whole program in memory, so at most two run at once, which keeps the links of every test project within sbt's heap.
 Global / concurrentRestrictions += Tags.limit(NativeTags.Link, 2)
@@ -376,8 +377,8 @@ lazy val sbtCodegen = project
     tlVersionIntroduced           := Map("2.12" -> "0.8.0", "3" -> "0.8.0"),
     // The plugin takes none of the other modules' common settings, so it carries the licence as their jars do.
     Compile / packageBin / mappings += (repositoryRoot / "LICENSE" -> "META-INF/LICENSE"),
-    // The scripted builds run on the newest sbt of each major version, with this build's xkafka-codegen and format modules published locally.
-    scriptedSbt := (if (scalaBinaryVersion.value == "2.12") "1.13.1" else "2.1.0"),
+    // The scripted builds run on this build's own sbt and on the newest sbt 2, with this build's xkafka-codegen and format modules published locally.
+    scriptedSbt := (if (scalaBinaryVersion.value == "2.12") sbtVersion.value else sbt2Version),
     scriptedLaunchOpts ++= Seq("-Xmx2g", s"-Dplugin.version=${version.value}"),
     scriptedBufferLog    := false,
     scriptedDependencies :=

@@ -9,7 +9,7 @@ import NativeLibraries._
   * publish jobs, the dependency cache every job shares, and the librdkafka library build the JavaScript jobs keep between runs.
   */
 object CI {
-  def settings(librdkafka: Librdkafka, nodeVersion: String, clientJs: Project): Seq[Def.Setting[_]] = {
+  def settings(librdkafka: Librdkafka, nodeVersion: String, sbt2Version: String, clientJs: Project): Seq[Def.Setting[_]] = {
 
     /** A file of this repository as the workflow names it, relative to the repository root. */
     def repositoryPath(file: File): String =
@@ -76,6 +76,9 @@ object CI {
     // sbt fetches some artifacts only when a task needs them, so the job also runs the tasks that fetch the compiler bridges, scalafmt, the code
     // generators' tools, the Scala.js linkers and the releases MiMa compares with; with these, every sbt command the workflow runs works offline,
     // except that a macOS job fetches its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name.
+    // Two builds that are not this one run in the workflow too: the plugin's scripted builds, on this build's sbt and on sbt 2, and the downstream
+    // build that the leak checks and smoke tests run. The job compiles an empty build on sbt 2, which fetches sbt 2 and the compiler and bridge
+    // its scripted builds compile with, and loads the downstream build, which fetches its plugins; their libraries are this build's.
     // The librdkafka release, which the build downloads itself, is kept with them.
     // One cache serves Linux and macOS on either architecture, so Coursier is told to keep its cache on macOS where it does on Linux.
     val dependencyCachePaths = List("~/.cache/coursier/v1", "~/.sbt", "!~/.sbt/**/*.lock", repositoryPath(downloads)).mkString("\n")
@@ -178,6 +181,23 @@ object CI {
               List(
                 dependencyCache("restore", "Look for the build's dependencies", "lookup-only" -> "true").withId(Some(dependencyCacheId)),
                 WorkflowStep.Sbt(resolveDependencies, name = Some("Resolve the build's dependencies"), cond = missing),
+                WorkflowStep.Run(
+                  List(
+                    "mkdir -p target/sbt2-dependencies/project",
+                    "cd target/sbt2-dependencies",
+                    s"echo 'sbt.version=$sbt2Version' > project/build.properties",
+                    s"""echo 'scalaVersion := "${scalaVersion.value}"' > build.sbt""",
+                    // sbt 2 otherwise starts a server in the background and returns before it has fetched everything.
+                    "sbt --server --batch compile"
+                  ),
+                  name = Some("Resolve sbt 2 for the plugin's scripted builds"),
+                  cond = missing
+                ),
+                WorkflowStep.Run(
+                  List("cd tests/downstream", "XKAFKA_VERSION=0.0.0 sbt --batch projects"),
+                  name = Some("Resolve the downstream build's plugins"),
+                  cond = missing
+                ),
                 dependencyCache("save", "Save the build's dependencies").withCond(missing)
               )
             case step => List(step)

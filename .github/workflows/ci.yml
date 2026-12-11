@@ -359,6 +359,21 @@ jobs:
         if: steps.dependency-cache.outputs.cache-hit != 'true'
         run: sbt +update streamsFixture/update docs/update scalafmtSbtCheck kernelJVM/scalaCompilerBridgeBinaryJar sbtCodegen/compile Test/managedSources rootJS/scalaJSLinkerImpl clientJS/librdkafkaArchive mimaPreviousClassfiles
 
+      - name: Resolve sbt 2 for the plugin's scripted builds
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p target/sbt2-dependencies/project
+          cd target/sbt2-dependencies
+          echo 'sbt.version=2.1.2' > project/build.properties
+          echo 'scalaVersion := "3.9.0"' > build.sbt
+          sbt --server --batch compile
+
+      - name: Resolve the downstream build's plugins
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        run: |
+          cd tests/downstream
+          XKAFKA_VERSION=0.0.0 sbt --batch projects
+
       - name: Save the build's dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
