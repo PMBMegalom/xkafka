@@ -76,9 +76,10 @@ object CI {
     // sbt fetches some artifacts only when a task needs them, so the job also runs the tasks that fetch the compiler bridges, scalafmt, the code
     // generators' tools, the Scala.js linkers and the releases MiMa compares with; with these, every sbt command the workflow runs works offline,
     // except that a macOS job fetches its own protoc. The streams fixture and the site are not aggregated by the root, so they are resolved by name.
-    // Two builds that are not this one run in the workflow too: the plugin's scripted builds, on this build's sbt and on sbt 2, and the downstream
-    // build that the leak checks and smoke tests run. The job compiles an empty build on sbt 2, which fetches sbt 2 and the compiler and bridge
-    // its scripted builds compile with, and loads the downstream build, which fetches its plugins; their libraries are this build's.
+    // Three builds that are not this one run in the workflow too: the plugin's scripted builds, on this build's sbt and on sbt 2, the downstream
+    // build that the leak checks and smoke tests run, and the microbenchmarks, on sbt 2. The job compiles an empty build on sbt 2, which fetches
+    // sbt 2 and the compiler and bridge its scripted builds compile with, loads the downstream build, which fetches its plugins, and resolves the
+    // microbenchmarks' build; their libraries are this build's.
     // The librdkafka release, which the build downloads itself, is kept with them.
     // One cache serves Linux and macOS on either architecture, so Coursier is told to keep its cache on macOS where it does on Linux.
     val dependencyCachePaths = List("~/.cache/coursier/v1", "~/.sbt", "!~/.sbt/**/*.lock", repositoryPath(downloads)).mkString("\n")
@@ -203,6 +204,13 @@ object CI {
                 WorkflowStep.Run(
                   List("cd tests/downstream", "XKAFKA_VERSION=0.0.0 sbt --batch projects"),
                   name = Some("Resolve the downstream build's plugins"),
+                  cond = missing
+                ),
+                WorkflowStep.Run(
+                  // Against the xkafka release the build names by default, whose libraries are nearly all this build's. The Scala.js linker is
+                  // fetched only once something links, and the formatter once something is checked, which `update` does neither of.
+                  List("cd microbenchmarks", "sbt --server --batch update microbenchmarksJS/scalaJSLinkerImpl scalafmtSbtCheck"),
+                  name = Some("Resolve the microbenchmarks' build"),
                   cond = missing
                 ),
                 dependencyCache("save", "Save the build's dependencies").withCond(missing)
@@ -429,6 +437,34 @@ object CI {
           githubWorkflowJobSetup.value.toList ++ List(
             cacheLibrdkafkaLibrary.value,
             WorkflowStep.Run(List("scripts/js-leak-check.sh"), name = Some("Check the Scala.js library's asynchronous calls for leaks"))
+          ),
+        oses = List("ubuntu-24.04"),
+        scalas = Nil,
+        javas = List(JavaSpec.temurin("17")),
+        timeoutMinutes = Some(45)
+      ),
+      ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
+        id = "microbenchmarks",
+        name = "Microbenchmarks",
+        steps =
+          githubWorkflowJobSetup.value.toList ++ List(
+            setupNode,
+            WorkflowStep.Run(
+              List("cd microbenchmarks", "sbt --server --batch scalafmtCheckAll scalafmtSbtCheck"),
+              name = Some("Check the microbenchmarks' formatting")
+            ),
+            WorkflowStep.Run(
+              // Each benchmark once, briefly, against this build: too short to measure, but long enough to fail where a benchmark no longer builds
+              // or no longer does the work it says it measures.
+              List(
+                """sbt --error 'set ThisBuild/version := "0.0.0-MICROBENCHMARKS"' publishLocal""",
+                "cd microbenchmarks",
+                "export XKAFKA_VERSION=0.0.0-MICROBENCHMARKS",
+                """sbt --server --batch""" + List("microbenchmarks", "microbenchmarksNative", "microbenchmarksJS")
+                  .map(project => s""" "$project/Jmh/run -wi 0 -i 1 -f 1 -r 100ms -foe true"""").mkString
+              ),
+              name = Some("Run each microbenchmark once on every platform")
+            )
           ),
         oses = List("ubuntu-24.04"),
         scalas = Nil,

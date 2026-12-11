@@ -82,7 +82,7 @@ object HeaderDeserializer:
 
   given bytes: HeaderDeserializer[Chunk[Byte]] = instance(_.toRight(ValidationError.MissingHeaderValue))
 
-  given utf8: HeaderDeserializer[String] = bytes.map(value => new String(value.toArray, StandardCharsets.UTF_8))
+  given utf8: HeaderDeserializer[String] = bytes.map(value => Bytes.read(value)(new String(_, _, _, StandardCharsets.UTF_8)))
 
   given int: HeaderDeserializer[Int] = fixedWidth(4).map(_.foldLeft(0)((result, byte) => (result << 8) | (byte & 0xff)))
 

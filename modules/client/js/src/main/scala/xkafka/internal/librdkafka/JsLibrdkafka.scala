@@ -979,7 +979,7 @@ private[xkafka] final class JsLibrdkafka[F[_]](using F: Async[F]) extends KafkaD
   /** Bytes for a `const void *` argument. Empty bytes still get a pointer, since the shim reads a null pointer as no value at all. */
   private def bytes(value: Option[Chunk[Byte]]): (js.Any, Int) =
     value.fold[(js.Any, Int)]((null, 0)): chunk =>
-      if chunk.isEmpty then (new Int8Array(1), 0) else (byteArray2Int8Array(chunk.toArray), chunk.size)
+      if chunk.isEmpty then (new Int8Array(1), 0) else (byteArray2Int8Array(Bytes.array(chunk)), chunk.size)
 
   /** Copies bytes out of librdkafka's memory, which the message owns. */
   private def chunk(pointer: js.Any, size: js.Any): Option[Chunk[Byte]] =

@@ -112,7 +112,7 @@ object Deserializer:
   def bytes[F[_]](using F: ApplicativeThrow[F]): Deserializer[F, Chunk[Byte]] =
     instance((topic, _, value) => F.fromOption(value, new NullValueException(topic)))
 
-  def utf8[F[_]: ApplicativeThrow]: Deserializer[F, String] = bytes[F].map(value => new String(value.toArray, StandardCharsets.UTF_8))
+  def utf8[F[_]: ApplicativeThrow]: Deserializer[F, String] = bytes[F].map(value => Bytes.read(value)(new String(_, _, _, StandardCharsets.UTF_8)))
 
 /** How a program writes and reads one type, as a streams program needs for the topics it both writes and reads. */
 final case class Serde[F[_], A](serializer: Serializer[F, A], deserializer: Deserializer[F, A]):
@@ -137,7 +137,7 @@ object Serde:
     val deserializer =
       Deserializer.instance[F, Long]: (topic, _, value) =>
         value match
-          case Some(read) if read.size == 8 => F.pure(ByteBuffer.wrap(read.toArray).getLong)
+          case Some(read) if read.size == 8 => F.pure(Bytes.read(read)(ByteBuffer.wrap(_, _, _).getLong))
           case Some(read)                   => F
               .raiseError(new IllegalArgumentException(s"a long is 8 bytes, but a record of topic '${topic.value}' held ${read.size}"))
           case None => F.raiseError(new Deserializer.NullValueException(topic))

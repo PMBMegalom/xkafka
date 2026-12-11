@@ -81,9 +81,9 @@ private[xkafka] object StoreContents:
   val keys: Ordering[Chunk[Byte]] =
     (a, b) =>
       // Keys read and written are held in arrays of bytes, which these are without a copy; a chunk held otherwise is copied into one.
-      val left  = a.toArraySlice[Byte]
-      val right = b.toArraySlice[Byte]
-      compared(left.values, left.offset, left.length, right.values, right.offset, right.length)
+      Bytes.read(a)((left, leftFrom, leftSize) =>
+        Bytes.read(b)((right, rightFrom, rightSize) => compared(left, leftFrom, leftSize, right, rightFrom, rightSize))
+      )
 
   /** Two runs of bytes by their bytes taken as unsigned, a shorter run before a longer one it starts. */
   private def compared(left: Array[Byte], leftFrom: Int, leftSize: Int, right: Array[Byte], rightFrom: Int, rightSize: Int): Int =

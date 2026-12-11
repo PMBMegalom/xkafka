@@ -1132,9 +1132,7 @@ private[xkafka] final class NativeLibrdkafka[F[_]](using F: Sync[F]) extends Kaf
   private def cBytes(value: Option[Chunk[Byte]])(using Zone): (CVoidPtr, CSize) =
     value.fold[(CVoidPtr, CSize)]((null, 0.toUSize)): bytes =>
       val pointer = alloc[CChar](math.max(1, bytes.size))
-      if bytes.nonEmpty then
-        val slice = bytes.toArraySlice
-        memcpy(pointer, slice.values.at(slice.offset), bytes.size.toUSize): Unit
+      if bytes.nonEmpty then Bytes.read(bytes)((values, offset, length) => memcpy(pointer, values.at(offset), length.toUSize)): Unit
       (pointer, bytes.size.toUSize)
 
   private def chunk(pointer: CVoidPtr, size: CSize): Chunk[Byte] =
