@@ -207,8 +207,9 @@ object CI {
                   cond = missing
                 ),
                 WorkflowStep.Run(
-                  // Against the xkafka release the build names by default, whose libraries are nearly all this build's.
-                  List("cd microbenchmarks", "sbt --server --batch update"),
+                  // Against the xkafka release the build names by default, whose libraries are nearly all this build's. The Scala.js linker is
+                  // fetched only once something links, which `update` does not.
+                  List("cd microbenchmarks", "sbt --server --batch update microbenchmarksJS/scalaJSLinkerImpl"),
                   name = Some("Resolve the microbenchmarks' build"),
                   cond = missing
                 ),

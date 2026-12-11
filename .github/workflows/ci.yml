@@ -390,7 +390,7 @@ jobs:
         if: steps.dependency-cache.outputs.cache-hit != 'true'
         run: |
           cd microbenchmarks
-          sbt --server --batch update
+          sbt --server --batch update microbenchmarksJS/scalaJSLinkerImpl
 
       - name: Save the build's dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'
