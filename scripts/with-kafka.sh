@@ -20,6 +20,7 @@ election_topic="xkafka-election"
 registry_name="xkafka-registry-$$"
 registry_port="${XKAFKA_SCHEMA_REGISTRY_PORT:-18081}"
 registry_image="confluentinc/cp-schema-registry:8.4.1"
+broker_image="apache/kafka:4.3.1"
 # Brokers of the oldest and newest releases xkafka's streams groups support, beside the main broker's, for the streams group tests.
 streams_name="xkafka-streams-$$"
 streams_releases=(4.2.2 4.4.0)
@@ -132,6 +133,28 @@ cp "$secrets_dir/ca.pem" "$secrets_dir/authorities-hashed/$(openssl x509 -hash -
 chmod a+r "$secrets_dir"/*.pem "$secrets_dir"/authorities-*/*
 chmod a+rx "$secrets_dir"/authorities-*
 
+# Docker Hub now and then times out, which would fail a run before any test, so each image the run needs is pulled first, a few times if need be,
+# and every container below starts from an image already here.
+pull() {
+  local image="$1" attempt
+  for attempt in 1 2 3 4 5; do
+    docker image inspect "$image" >/dev/null 2>&1 && return 0
+    docker pull --quiet "$image" >/dev/null && return 0
+    echo "pulling $image failed (attempt $attempt of 5)" >&2
+    [[ "$attempt" -eq 5 ]] || sleep $((attempt * 10))
+  done
+  return 1
+}
+
+pull "$broker_image"
+if [[ "$streams" == false ]]; then
+  pull "$registry_image"
+else
+  for release in "${streams_releases[@]}"; do
+    pull "apache/kafka:$release"
+  done
+fi
+
 docker run --detach --rm \
   --name "$container_name" \
   --publish "$host_port:9092" \
@@ -177,7 +200,7 @@ docker run --detach --rm \
   --env KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=1 \
   --env KAFKA_LOG_DIRS=/tmp/kraft-combined-logs \
   --env CLUSTER_ID=4L6g3nShT-eMCtK--X86sw \
-  apache/kafka:4.3.1 >/dev/null
+  "$broker_image" >/dev/null
 
 if [[ "$streams" == false ]]; then
   # Each broker of the cluster is also one of its three controllers. Leaders are moved back to the preferred
@@ -206,7 +229,7 @@ if [[ "$streams" == false ]]; then
       --env KAFKA_HEAP_OPTS="-Xmx384m -Xms384m" \
       --env KAFKA_LOG_DIRS=/tmp/kraft-combined-logs \
       --env CLUSTER_ID=5M7h4oTiU-fNDuL--Y97tx \
-      apache/kafka:4.3.1 >/dev/null
+      "$broker_image" >/dev/null
   done
 else
   # Streams group members heartbeat every half second on these brokers and the main one, so the tests see a rebalance within seconds, and
