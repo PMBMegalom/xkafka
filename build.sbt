@@ -1,11 +1,8 @@
-import java.net.URI
-import java.security.MessageDigest
-
-import scala.sys.process.Process
-import scala.sys.process.ProcessLogger
-
 import laika.helium.config.{HeliumIcon, IconLink}
 import org.typelevel.sbt.gha.{Permissions, PermissionValue}
+import Librdkafka._
+import NativeLibraries._
+import Rocksdb._
 
 ThisBuild / scalaVersion     := "3.9.0"
 ThisBuild / tlBaseVersion    := "0.8"
@@ -49,8 +46,7 @@ val librdkafkaVersion    = "2.16.0"
 val librdkafkaSha256     = "e6b61de61d3282879a88e4ee3d9f634a8b05bf78a9198dfc25c4820c0c9ed231"
 val rocksdbVersion       = "10.10.1.1" // rocksdbjni on the JVM, and the libraries its jar carries on the others
 val rocksdbSha256        = "e862cc37a22df8f1e7c12556f5141ce65d782af77e30aee1bd7d488d7c554fde"
-// The RocksDB release that jar carries, which the library reports of itself: a jar's version may add a fourth number for a build of one release.
-val rocksdbRelease         = rocksdbVersion.split('.').take(3).mkString(".")
+
 val munitVersion           = "1.3.6"
 val munitCatsEffectVersion = "2.2.1"
 val munitScalacheckVersion = "1.3.1"
@@ -58,38 +54,10 @@ val catsLawsVersion        = "2.13.0"
 val disciplineMunitVersion = "2.0.0"
 val slf4jVersion           = "2.0.20"
 
-val librdkafkaArchive = taskKey[File]("Downloads the pinned librdkafka release once, and verifies it")
-val librdkafkaPrefix  = settingKey[File]("Directory containing the librdkafka include and lib directories")
-val prepareLibrdkafka = taskKey[File]("Downloads, verifies, and builds the pinned librdkafka release")
-
-val librdkafkaLibraryBuild = settingKey[File]("Where the JavaScript backend's library is built, along with the librdkafka it links in")
-val librdkafkaMuslBuild    = settingKey[File]("Where the musl library is built in an Alpine container")
-val npmLibrdkafkaPackages  = settingKey[File]("Where the @xkafka/librdkafka npm packages are assembled")
-val npmLibrdkafkaLocal     = settingKey[File]("The umbrella package the tests install, which names this platform's package by path")
-val sharedLibrdkafka       = taskKey[File]("Builds the C shim and the pinned librdkafka, with its own OpenSSL, zlib and zstd, as one shared library")
-val npmLibrdkafka          = taskKey[File]("Assembles the @xkafka/librdkafka npm package and the package for this platform")
-val forgetStaleLibrdkafka  = taskKey[Unit]("Removes the tests' installed library and npm locks when they come from an earlier library identity")
-val npmLibrdkafkaMusl      =
-  taskKey[File]("Builds the library for musl on this machine's architecture in an Alpine container, checks it loads there, and packages it")
-
-val rocksdbJar         = taskKey[File]("The pinned rocksdbjni jar, as the JVM client resolves it, verified against its checksum")
-val prepareRocksdb     = taskKey[File]("Extracts the RocksDB library for this platform from the pinned rocksdbjni jar")
-val sharedRocksdb      = taskKey[File]("Builds the RocksDB shim into the shared library the @xkafka/rocksdb npm packages carry")
-val npmRocksdbLocal    = settingKey[File]("The @xkafka/rocksdb package the tests install, which names this platform's package by path")
-val npmRocksdb         = taskKey[File]("Assembles the @xkafka/rocksdb npm package and the package for this platform")
-val forgetStaleRocksdb = taskKey[Unit]("Removes the tests' installed RocksDB packages and npm locks when they come from an earlier shim identity")
-val npmRocksdbMusl     = taskKey[File]("Builds the RocksDB shim for musl in an Alpine container, checks it opens a store there, and packages it")
-val rocksdbShimTest    = taskKey[Unit]("Tests the RocksDB shim in C, through the library the npm package carries, under a leak checker")
-
-val repositoryRoot = file(".")
-val isMacOs        = sys.props.getOrElse("os.name", "").toLowerCase.contains("mac")
-
-// The libraries taken from the rocksdbjni jar, which the JavaScript and Native builds share.
-val rocksdbRoot = repositoryRoot / "target" / s"rocksdb-$rocksdbVersion"
-// What the build downloads itself, beside the dependencies sbt resolves, which the workflow keeps with them.
-val downloads = repositoryRoot / "target" / "downloads"
-
-def sha256(bytes: Array[Byte]): String = MessageDigest.getInstance("SHA-256").digest(bytes).iterator.map(byte => f"${byte & 0xff}%02x").mkString
+// The native libraries the JavaScript and Native backends build, from the releases pinned above; project/Librdkafka.scala and project/Rocksdb.scala
+// build them and their npm packages.
+val librdkafka = Librdkafka(librdkafkaVersion, librdkafkaSha256)
+val rocksdb    = Rocksdb(rocksdbVersion, rocksdbSha256)
 
 /** A file of this repository as the workflow names it, relative to the repository root. */
 def repositoryPath(file: File): String =
@@ -113,9 +81,6 @@ val installNativeDependencies = WorkflowStep.Run(
   cond = Some("startsWith(matrix.os, 'ubuntu')")
 )
 
-// What the musl library's build installs in its Alpine container.
-val librdkafkaMuslPackages = Seq("build-base", "perl", "bash", "curl", "linux-headers", "python3")
-
 // The JavaScript backend's library takes minutes to build, mostly compiling OpenSSL, so the librdkafka build behind it is kept between runs.
 // Only what linking the library and packaging it read is kept: the whole build is gigabytes, which pushes the repository's caches out.
 // The cache action takes its paths as one string, a path per line.
@@ -136,14 +101,15 @@ def cacheLibrdkafkaLibrary = Def.setting {
   val paths = (built ++ licenses).map((client.js / librdkafkaLibraryBuild).value / _) ++ built.map((client.js / librdkafkaMuslBuild).value / _)
   // The key names what the kept build is made from: the librdkafka release, the script that builds it, and the Alpine container the musl build
   // runs in, with the packages it installs there. The shim is compiled after the cache is restored, so it is not among them.
-  val musl = s"node$nodeVersion-${sha256(librdkafkaMuslPackages.mkString(" ").getBytes("UTF-8")).take(12)}"
+  val musl = s"node$nodeVersion-${sha256(Librdkafka.muslPackages.mkString(" ").getBytes("UTF-8")).take(12)}"
   WorkflowStep.Use(
     UseRef.Public("actions", "cache", "v6"),
     name = Some("Cache the librdkafka library build"),
     params = Map(
       "path" -> paths.map(repositoryPath).mkString("\n"),
-      "key"  -> (s"librdkafka-library-$${{ runner.os }}-$${{ runner.arch }}-$librdkafkaVersion-${librdkafkaSha256.take(12)}-$musl-" +
-        "${{ hashFiles('scripts/build-librdkafka-library.sh') }}")
+      "key"  ->
+        (s"librdkafka-library-$${{ runner.os }}-$${{ runner.arch }}-$librdkafkaVersion-${librdkafkaSha256.take(12)}-$musl-" +
+          "${{ hashFiles('scripts/build-librdkafka-library.sh') }}")
     )
   )
 }
@@ -199,11 +165,12 @@ def isSetupJava(ref: UseRef): Boolean = ref match {
 }
 
 // setup-java caches nothing, and the update each job ran on a cache miss becomes the restore.
-ThisBuild / githubWorkflowJobSetup ~= (_.flatMap {
-  case step: WorkflowStep.Use if isSetupJava(step.ref)            => List(step.withParams(step.params - "cache"))
-  case step: WorkflowStep.Sbt if step.commands == List("+update") => List(coursierCacheAsOnLinux, restoreDependencies)
-  case step                                                       => List(step)
-})
+ThisBuild / githubWorkflowJobSetup ~=
+  (_.flatMap {
+    case step: WorkflowStep.Use if isSetupJava(step.ref)            => List(step.withParams(step.params - "cache"))
+    case step: WorkflowStep.Sbt if step.commands == List("+update") => List(coursierCacheAsOnLinux, restoreDependencies)
+    case step                                                       => List(step)
+  })
 
 ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
   id = "dependencies",
@@ -554,284 +521,6 @@ def waitingForDependencies(job: WorkflowJob): WorkflowJob =
 // made the publish job of a run fail when another push came while it ran. Uploads expire instead.
 ThisBuild / githubWorkflowIncludeClean := false
 
-// librdkafka links TLS, SASL SCRAM/OAUTHBEARER, and gzip/zstd decompression against system libraries rather than
-// vendoring them, so both its build and the Scala Native link need to find them. Linux distributions install them
-// where the toolchain already looks; Homebrew keeps them keg-only, so on macOS their prefixes have to be discovered
-// and passed explicitly. Where pkg-config is installed, librdkafka's configure asks it too, and on macOS it adds
-// Homebrew's default OpenSSL to the search path, so the prefixes found here are put ahead of it.
-def homebrewPrefixes: Seq[File] = {
-  def prefix(formula: String): Option[String] =
-    scala.util.Try(Process(Seq("brew", "--prefix", formula)).!!(ProcessLogger(_ => (), _ => ())).trim).toOption.filter(_.nonEmpty)
-  if (!isMacOs) Nil else Seq("openssl@3", "zstd", "zlib").flatMap(prefix).map(file).filter(_.isDirectory)
-}
-
-def runCommand(log: Logger, command: Seq[String], directory: File, environment: (String, String)*): Unit = {
-  val exitCode = Process(command, directory, environment: _*).!(ProcessLogger(log.info(_), log.error(_)))
-  if (exitCode != 0)
-    sys.error(s"command failed (${command.mkString(" ")})")
-}
-
-/** Downloads the pinned librdkafka release into `downloads` once, and verifies it. */
-def fetchLibrdkafka(log: Logger): File = {
-  val archive  = downloads / s"librdkafka-$librdkafkaVersion.tar.gz"
-  val download = URI.create(s"https://github.com/confluentinc/librdkafka/archive/refs/tags/v$librdkafkaVersion.tar.gz").toURL
-
-  IO.createDirectory(downloads)
-  if (!archive.isFile) {
-    log.info(s"Downloading librdkafka $librdkafkaVersion")
-    // Written beside the archive and renamed into place, so a build running at the same time never reads half of it.
-    val partial = java.io.File.createTempFile("librdkafka", ".part", downloads)
-    val input   = download.openStream()
-    try IO.transfer(input, partial)
-    finally input.close()
-    IO.move(partial, archive)
-  }
-
-  val actualSha256 = sha256(IO.readBytes(archive))
-  if (actualSha256 != librdkafkaSha256)
-    sys.error(s"librdkafka checksum mismatch: expected $librdkafkaSha256, got $actualSha256")
-  archive
-}
-
-// The C shim both librdkafka backends call. Scala Native compiles it from its resources; the JavaScript backend links it into a shared library.
-val librdkafkaShim =
-  Seq("xkafka_librdkafka.c", "xkafka_librdkafka_async.c", "xkafka_crypto.c", "xkafka_socket.c").map(repositoryRoot / "modules" / "client" / "native" /
-    "src" / "main" /
-    "resources" /
-    "scala-native" / _)
-
-// The library's identity: the librdkafka release and everything the npm packages are made from, the shim sources, the script that builds them into
-// the library and the umbrella package's loader. It versions the npm packages, so a change to any of them publishes new ones and each xkafka build
-// depends on the packages made from its own sources, and the library reports it, so the JavaScript backend refuses one built from anything else.
-val librdkafkaShimId = {
-  val digest = MessageDigest.getInstance("SHA-256")
-  val inputs = librdkafkaShim ++ Seq(
-    repositoryRoot / "scripts" / "build-librdkafka-library.sh",
-    repositoryRoot / "modules" / "client" / "js" / "npm" / "librdkafka" / "index.js"
-  )
-  inputs.foreach(source => digest.update(IO.readBytes(source)))
-  s"$librdkafkaVersion-${digest.digest().iterator.map(byte => f"${byte & 0xff}%02x").mkString.take(12)}"
-}
-
-/** The command that builds the shim and the pinned librdkafka in `buildRoot` into one shared library, the way the npm packages carry it. */
-def librdkafkaLibraryCommand(buildRoot: File, archive: File, output: File): Seq[String] =
-  Seq(
-    (repositoryRoot / "scripts" / "build-librdkafka-library.sh").getAbsolutePath,
-    archive.getAbsolutePath,
-    buildRoot.getAbsolutePath,
-    output.getAbsolutePath,
-    librdkafkaShimId
-  ) ++ librdkafkaShim.map(_.getAbsolutePath)
-
-// Each platform package by its npm name suffix, which reads as the `os`, `cpu` and, on Linux, the `libc` npm installs it for, and how its
-// description names it.
-val npmPlatforms = Seq(
-  "darwin-arm64"     -> "macOS on Apple silicon",
-  "darwin-x64"       -> "macOS on Intel",
-  "linux-x64-gnu"    -> "Linux x64 with glibc",
-  "linux-arm64-gnu"  -> "Linux arm64 with glibc",
-  "linux-x64-musl"   -> "Linux x64 with musl",
-  "linux-arm64-musl" -> "Linux arm64 with musl"
-)
-
-/** The platform this build runs on, as the platform packages name it. */
-def hostNpmPlatform: String = {
-  val cpu = sys.props.getOrElse("os.arch", "") match {
-    case "aarch64" | "arm64" => "arm64"
-    case _                   => "x64"
-  }
-  val musl = !isMacOs && Option(new File("/lib").listFiles).exists(_.exists(_.getName.startsWith("ld-musl-")))
-  if (isMacOs) s"darwin-$cpu" else s"linux-$cpu-${if (musl) "musl" else "gnu"}"
-}
-
-/** The package.json of an @xkafka package: the fields they all share, then the package's own. */
-def npmPackageJson(name: String, version: String, description: String, license: String, fields: (String, scalajsbundler.util.JSON)*): String = {
-  import scalajsbundler.util.JSON
-  val common = Seq(
-    "name"        -> JSON.str(name),
-    "version"     -> JSON.str(version),
-    "description" -> JSON.str(description),
-    "license"     -> JSON.str(license),
-    "repository"  -> JSON.objStr(Seq("type" -> "git", "url" -> "git+https://github.com/PMBMegalom/xkafka.git"))
-  )
-  JSON.obj(common ++ fields: _*).toJson + "\n"
-}
-
-/** Writes the package of one platform, holding its library and the licenses of everything linked into it, and answers its directory. */
-def writePlatformPackage(root: File, platform: String, library: File, sources: File): File = {
-  import scalajsbundler.util.JSON
-  val label     = npmPlatforms.toMap.getOrElse(platform, sys.error(s"no npm package is built for $platform"))
-  val os        = platform.split('-')(0)
-  val cpu       = platform.split('-')(1)
-  val libc      = platform.split('-').lift(2).map(value => if (value == "gnu") "glibc" else value)
-  val fileName  = if (os == "darwin") "libxkafka_librdkafka.dylib" else "libxkafka_librdkafka.so"
-  val directory = root / s"librdkafka-$platform"
-  val deps      = sources / "mklove" / "deps" / "src"
-  val notices   = Seq(
-    "xkafka shim (MIT)"                   -> (repositoryRoot / "LICENSE"),
-    "librdkafka and the code it bundles"  -> (sources / "LICENSES.txt"),
-    "OpenSSL (Apache-2.0)"                -> (deps / "libcrypto" / "LICENSE.txt"),
-    "Zstandard (BSD-3-Clause or GPL-2.0)" -> (deps / "libzstd" / "LICENSE"),
-    "zlib (Zlib)"                         -> (deps / "zlib" / "LICENSE")
-  )
-
-  IO.delete(directory)
-  IO.copyFile(library, directory / fileName)
-  IO.write(directory / "LICENSES.txt", notices.map { case (title, file) => s"==== $title ====\n\n${IO.read(file)}" }.mkString("\n\n"))
-  IO.write(
-    directory / "package.json",
-    npmPackageJson(
-      s"@xkafka/librdkafka-$platform",
-      librdkafkaShimId,
-      s"librdkafka $librdkafkaVersion with OpenSSL, zlib and zstd, built for xkafka on $label",
-      "MIT AND BSD-2-Clause AND Apache-2.0 AND BSD-3-Clause AND Zlib",
-      Seq("os" -> JSON.arr(JSON.str(os)), "cpu" -> JSON.arr(JSON.str(cpu))) ++
-        libc.map(value => "libc" -> JSON.arr(JSON.str(value))) :+
-        ("files" -> JSON.arr(JSON.str(fileName), JSON.str("LICENSES.txt"))): _*
-    )
-  )
-  directory
-}
-
-/** Writes the umbrella package, which depends on each platform package, at the versions given, and finds the one npm installed. */
-def writeUmbrellaPackage(directory: File, clientBase: File, platforms: Seq[(String, String)]): Unit = {
-  import scalajsbundler.util.JSON
-  IO.delete(directory)
-  IO.copyFile(clientBase / "npm" / "librdkafka" / "index.js", directory / "index.js")
-  IO.write(
-    directory / "package.json",
-    npmPackageJson(
-      "@xkafka/librdkafka",
-      librdkafkaShimId,
-      s"librdkafka $librdkafkaVersion for xkafka on Node.js, prebuilt for each supported platform",
-      "MIT",
-      "main"                 -> JSON.str("index.js"),
-      "files"                -> JSON.arr(JSON.str("index.js")),
-      "optionalDependencies" -> JSON.objStr(platforms.map { case (platform, version) => s"@xkafka/librdkafka-$platform" -> version })
-    )
-  )
-}
-
-/** The pinned rocksdbjni jar among the JVM client's resolved dependencies, where it is optional, verified against its checksum. */
-def verifiedRocksdbJar(report: UpdateReport): File = {
-  val jars = report.select(configurationFilter(), moduleFilter("org.rocksdb", "rocksdbjni", rocksdbVersion), artifactFilter(`type` = "jar")).distinct
-  val jar  = jars match {
-    case Seq(only) => only
-    case other     => sys.error(s"expected the JVM client to resolve one rocksdbjni $rocksdbVersion jar, found ${other.mkString(", ")}")
-  }
-
-  val actualSha256 = sha256(IO.readBytes(jar))
-  if (actualSha256 != rocksdbSha256)
-    sys.error(s"rocksdbjni checksum mismatch: expected $rocksdbSha256, got $actualSha256")
-  jar
-}
-
-// The library rocksdbjni carries for each platform the npm packages are built for, by its name in the jar.
-val rocksdbLibraries = Map(
-  "darwin-arm64"     -> "librocksdbjni-osx-arm64.jnilib",
-  "darwin-x64"       -> "librocksdbjni-osx-x86_64.jnilib",
-  "linux-x64-gnu"    -> "librocksdbjni-linux64.so",
-  "linux-arm64-gnu"  -> "librocksdbjni-linux-aarch64.so",
-  "linux-x64-musl"   -> "librocksdbjni-linux64-musl.so",
-  "linux-arm64-musl" -> "librocksdbjni-linux-aarch64-musl.so"
-)
-
-/** The RocksDB library of one platform, taken from the verified jar the first time it is asked for. */
-def rocksdbLibrary(jar: File, platform: String): File = {
-  val name    = rocksdbLibraries.getOrElse(platform, sys.error(s"rocksdbjni carries no library for $platform"))
-  val library = rocksdbRoot / platform / name
-  if (!library.isFile)
-    IO.withTemporaryDirectory(
-      staging => {
-        IO.unzip(jar, staging, new ExactFilter(name)): Unit
-        IO.move(staging / name, library)
-      },
-      keepDirectory = false
-    )
-  library
-}
-
-// The C shim through which both the JavaScript and the Native backend reach RocksDB.
-val rocksdbShim = repositoryRoot / "modules" / "client" / "native" / "src" / "main" / "resources" / "scala-native" / "xkafka_rocksdb.c"
-
-// The shim's identity: the RocksDB release and everything the npm packages are made from. It versions the packages and the shim reports it, so
-// the JavaScript backend refuses a shim built from anything else, as it does librdkafka's.
-val rocksdbShimId = {
-  val digest = MessageDigest.getInstance("SHA-256")
-  val inputs = Seq(
-    rocksdbShim,
-    repositoryRoot / "scripts" / "build-rocksdb-library.sh",
-    repositoryRoot / "modules" / "client" / "js" / "npm" / "rocksdb" / "index.js",
-    repositoryRoot / "modules" / "client" / "js" / "npm" / "rocksdb" / "LICENSES.txt"
-  )
-  inputs.foreach(source => digest.update(IO.readBytes(source)))
-  // The jar the libraries are taken from, so that another build of the same release makes other packages. npm takes a release's three numbers only.
-  digest.update(rocksdbSha256.getBytes("UTF-8"))
-  s"$rocksdbRelease-${digest.digest().iterator.map(byte => f"${byte & 0xff}%02x").mkString.take(12)}"
-}
-
-/** The command that builds the RocksDB shim into the shared library the npm packages carry. */
-def rocksdbLibraryCommand(output: File): Seq[String] =
-  Seq((repositoryRoot / "scripts" / "build-rocksdb-library.sh").getAbsolutePath, output.getAbsolutePath, rocksdbShimId, rocksdbShim.getAbsolutePath)
-
-/** Writes the RocksDB package of one platform, holding the shim, the RocksDB library and their licenses, and answers its directory. */
-def writeRocksdbPlatformPackage(root: File, platform: String, shim: File, library: File): File = {
-  import scalajsbundler.util.JSON
-  val label     = npmPlatforms.toMap.getOrElse(platform, sys.error(s"no npm package is built for $platform"))
-  val os        = platform.split('-')(0)
-  val cpu       = platform.split('-')(1)
-  val libc      = platform.split('-').lift(2).map(value => if (value == "gnu") "glibc" else value)
-  val shimName  = if (os == "darwin") "libxkafka_rocksdb.dylib" else "libxkafka_rocksdb.so"
-  val directory = root / s"rocksdb-$platform"
-  val licenses  = repositoryRoot / "modules" / "client" / "js" / "npm" / "rocksdb" / "LICENSES.txt"
-
-  IO.delete(directory)
-  IO.copyFile(shim, directory / shimName)
-  IO.copyFile(library, directory / library.getName)
-  IO.write(directory / "LICENSES.txt", s"==== xkafka shim (MIT) ====\n\n${IO.read(repositoryRoot / "LICENSE")}\n\n${IO.read(licenses)}")
-  IO.write(
-    directory / "package.json",
-    npmPackageJson(
-      s"@xkafka/rocksdb-$platform",
-      rocksdbShimId,
-      s"RocksDB $rocksdbRelease from rocksdbjni $rocksdbVersion, with the shim xkafka opens it through, on $label",
-      "MIT AND Apache-2.0 AND BSD-3-Clause AND BSD-2-Clause AND Zlib AND bzip2-1.0.6",
-      Seq("os" -> JSON.arr(JSON.str(os)), "cpu" -> JSON.arr(JSON.str(cpu))) ++
-        libc.map(value => "libc" -> JSON.arr(JSON.str(value))) :+
-        ("files" -> JSON.arr(JSON.str(shimName), JSON.str(library.getName), JSON.str("LICENSES.txt"))): _*
-    )
-  )
-  directory
-}
-
-/** Writes the RocksDB umbrella package, which depends on each platform package, at the versions given, and finds the one npm installed. */
-def writeRocksdbUmbrellaPackage(directory: File, clientBase: File, platforms: Seq[(String, String)]): Unit = {
-  import scalajsbundler.util.JSON
-  IO.delete(directory)
-  IO.copyFile(clientBase / "npm" / "rocksdb" / "index.js", directory / "index.js")
-  IO.write(
-    directory / "package.json",
-    npmPackageJson(
-      "@xkafka/rocksdb",
-      rocksdbShimId,
-      s"RocksDB $rocksdbRelease for xkafka on Node.js, prebuilt for each supported platform",
-      "MIT",
-      "main"                 -> JSON.str("index.js"),
-      "files"                -> JSON.arr(JSON.str("index.js")),
-      "optionalDependencies" -> JSON.objStr(platforms.map { case (platform, version) => s"@xkafka/rocksdb-$platform" -> version })
-    )
-  )
-}
-
-/** Removes the tests' installed @xkafka packages, and the npm locks that name them, when `name` was installed from another identity. */
-def forgetStalePackage(workspace: File, clientBase: File, name: String, identity: String): Unit = {
-  val locks = Seq(clientBase / "package-lock.json", workspace / "package-lock.json", workspace / "node_modules" / ".package-lock.json")
-  def installed(lock: File): Option[String] =
-    (play.api.libs.json.Json.parse(IO.read(lock)) \ "packages" \ s"node_modules/@xkafka/$name" \ "resolved").asOpt[String]
-  if (locks.exists(lock => lock.isFile && installed(lock).exists(!_.contains(s"/local/$identity/"))))
-    IO.delete(locks :+ (workspace / "node_modules" / "@xkafka"))
-}
-
 val commonSettings = Seq(
   headerLicense := Some(HeaderLicense.MIT("2026", "xkafka contributors")),
   scalacOptions += "-Wnonunit-statement",
@@ -1048,146 +737,26 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
     Compile / packageBin / mappings += (repositoryRoot / "THIRD_PARTY_NOTICES.md" -> "META-INF/THIRD_PARTY_NOTICES.md"),
     // The release the group connection names to the broker.
     buildInfoPackage := "xkafka.internal",
-    buildInfoKeys    := Seq[BuildInfoKey](version, "rocksdb" -> rocksdbRelease, "rocksdbjni" -> rocksdbVersion),
+    buildInfoKeys    := Seq[BuildInfoKey](version, "rocksdb" -> rocksdb.release, "rocksdbjni" -> rocksdbVersion),
     buildInfoOptions ++= Seq(BuildInfoOption.PackagePrivate, BuildInfoOption.ConstantValue)
   )
   // The JavaScript and Native builds both build the pinned librdkafka, and take their RocksDB library from the jar the JVM client resolves.
   .platformsSettings(JSPlatform, NativePlatform)(
-    librdkafkaArchive := fetchLibrdkafka(streams.value.log),
-    rocksdbJar        := verifiedRocksdbJar((LocalProject("clientJVM") / update).value)
+    librdkafkaArchive := librdkafka.fetch(streams.value.log),
+    rocksdbJar        := rocksdb.verifiedJar((LocalProject("clientJVM") / update).value)
   )
   .jsConfigure(
     _.enablePlugins(ScalaJSBundlerPlugin)
   )
   .jsSettings(
-    Compile / npmDependencies ++= Seq("koffi" -> koffiVersion, "@xkafka/librdkafka" -> librdkafkaShimId, "@xkafka/rocksdb" -> rocksdbShimId),
+    Compile / npmDependencies ++= Seq("koffi" -> koffiVersion, "@xkafka/librdkafka" -> librdkafka.shimId, "@xkafka/rocksdb" -> rocksdb.shimId),
     Compile / additionalNpmConfig += "license" -> scalajsbundler.util.JSON.str("MIT"),
     // koffi's install script only compiles koffi from source where no prebuilt binary matches the platform, and every platform xkafka
     // supports has one, so the script is declined.
     Compile / additionalNpmConfig += "allowScripts" -> scalajsbundler.util.JSON.obj(s"koffi@$koffiVersion" -> scalajsbundler.util.JSON.bool(false)),
     Test / additionalNpmConfig                      := (Compile / additionalNpmConfig).value,
-    // The build script reuses a build it finds, so each librdkafka release is built in a directory of its own.
-    librdkafkaLibraryBuild := target.value / s"librdkafka-shared-build-$librdkafkaVersion",
-    librdkafkaMuslBuild    := target.value / s"librdkafka-musl-build-$librdkafkaVersion",
-    npmLibrdkafkaPackages  := target.value / "npm",
-    npmLibrdkafkaLocal     := npmLibrdkafkaPackages.value / "local" / librdkafkaShimId / "librdkafka",
-    // Built the way the published library is: librdkafka's own build compiles OpenSSL, zlib and zstd from source and links them in statically,
-    // and the library exports only the shim's functions, so none of them can clash with the OpenSSL that Node itself carries.
-    sharedLibrdkafka := {
-      val log       = streams.value.log
-      val buildRoot = librdkafkaLibraryBuild.value
-      val output    = target.value / "xkafka-librdkafka" / (if (isMacOs) "libxkafka_librdkafka.dylib" else "libxkafka_librdkafka.so")
-      val built     = buildRoot / ".shim-id"
-      if (!output.isFile || !built.isFile || IO.read(built) != librdkafkaShimId) {
-        IO.createDirectory(buildRoot)
-        runCommand(log, librdkafkaLibraryCommand(buildRoot, fetchLibrdkafka(log), output), buildRoot)
-        IO.write(built, librdkafkaShimId)
-      }
-      output
-    },
-    // The umbrella package as npm gets it, whose platform packages are versioned like it, and a copy these tests install, which names this
-    // platform's package by path, so the tests find the library the way an application does.
-    npmLibrdkafka := {
-      val root     = npmLibrdkafkaPackages.value
-      val platform = hostNpmPlatform
-      val packaged = writePlatformPackage(root, platform, sharedLibrdkafka.value, librdkafkaLibraryBuild.value / "source")
-      writeUmbrellaPackage(root / "librdkafka", baseDirectory.value, npmPlatforms.map { case (name, _) => name -> librdkafkaShimId })
-      writeUmbrellaPackage(npmLibrdkafkaLocal.value, baseDirectory.value, Seq(platform -> s"file:${packaged.getAbsolutePath}"))
-      root
-    },
-    // The repository is mounted at its own path, so every path the build passes means the same inside the container.
-    npmLibrdkafkaMusl := {
-      val log       = streams.value.log
-      val buildRoot = librdkafkaLibraryBuild.value
-      val output    = librdkafkaMuslBuild.value / "libxkafka_librdkafka.so"
-      val build     = librdkafkaLibraryCommand(librdkafkaMuslBuild.value, fetchLibrdkafka(log), output).mkString(" ")
-      val project   = repositoryRoot.getAbsolutePath
-      val check     =
-        s"mkdir -p /tmp/koffi && npm install --silent --no-audit --no-fund --prefix /tmp/koffi koffi@$koffiVersion && " +
-          s"node ${(repositoryRoot / "scripts" / "check-librdkafka-library.cjs").getAbsolutePath} /tmp/koffi ${output.getAbsolutePath} $librdkafkaShimId"
-      runCommand(
-        log,
-        Seq(
-          "docker",
-          "run",
-          "--rm",
-          "--volume",
-          s"$project:$project",
-          "--workdir",
-          project,
-          s"node:$nodeVersion-alpine",
-          "sh",
-          "-c",
-          s"apk add --no-cache ${librdkafkaMuslPackages.mkString(" ")} >/dev/null && $build && $check"
-        ),
-        repositoryRoot
-      )
-      // The licenses come from the librdkafka sources, which the host's own build unpacks.
-      sharedLibrdkafka.value: Unit
-      writePlatformPackage(npmLibrdkafkaPackages.value, hostNpmPlatform.replace("-gnu", "-musl"), output, buildRoot / "source")
-    },
-    forgetStaleLibrdkafka := forgetStalePackage((Test / npmUpdate / crossTarget).value, baseDirectory.value, "librdkafka", librdkafkaShimId),
-    prepareRocksdb        := rocksdbLibrary(rocksdbJar.value, hostNpmPlatform),
-    // The shim alone, which opens the RocksDB library rocksdbjni carries, so it builds in moments.
-    sharedRocksdb := {
-      val log    = streams.value.log
-      val output = target.value / "xkafka-rocksdb" / (if (isMacOs) "libxkafka_rocksdb.dylib" else "libxkafka_rocksdb.so")
-      val built  = target.value / "xkafka-rocksdb" / ".shim-id"
-      if (!output.isFile || !built.isFile || IO.read(built) != rocksdbShimId) {
-        runCommand(log, rocksdbLibraryCommand(output), repositoryRoot)
-        IO.write(built, rocksdbShimId)
-      }
-      output
-    },
-    npmRocksdbLocal := npmLibrdkafkaPackages.value / "local" / rocksdbShimId / "rocksdb",
-    // As for librdkafka: the umbrella package as npm gets it, and a copy the tests install, which names this platform's package by path.
-    npmRocksdb := {
-      val root     = npmLibrdkafkaPackages.value
-      val platform = hostNpmPlatform
-      val packaged = writeRocksdbPlatformPackage(root, platform, sharedRocksdb.value, prepareRocksdb.value)
-      writeRocksdbUmbrellaPackage(root / "rocksdb", baseDirectory.value, npmPlatforms.map { case (name, _) => name -> rocksdbShimId })
-      writeRocksdbUmbrellaPackage(npmRocksdbLocal.value, baseDirectory.value, Seq(platform -> s"file:${packaged.getAbsolutePath}"))
-      root
-    },
-    // The check opens a store with the musl RocksDB library in the container, which shows both it and the shim work with musl.
-    npmRocksdbMusl := {
-      val log      = streams.value.log
-      val platform = s"linux-${hostNpmPlatform.split('-')(1)}-musl" // The container runs on this machine's architecture.
-      val output   = target.value / "xkafka-rocksdb-musl" / "libxkafka_rocksdb.so"
-      val library  = rocksdbLibrary(rocksdbJar.value, platform)
-      val project  = repositoryRoot.getAbsolutePath
-      val check    =
-        s"mkdir -p /tmp/koffi && npm install --silent --no-audit --no-fund --prefix /tmp/koffi koffi@$koffiVersion && " +
-          s"node ${(repositoryRoot / "scripts" / "check-rocksdb-library.cjs").getAbsolutePath} /tmp/koffi ${output.getAbsolutePath} " +
-          s"${library.getAbsolutePath} $rocksdbShimId $rocksdbRelease"
-      runCommand(
-        log,
-        Seq(
-          "docker",
-          "run",
-          "--rm",
-          "--volume",
-          s"$project:$project",
-          "--workdir",
-          project,
-          s"node:$nodeVersion-alpine",
-          "sh",
-          "-c",
-          s"apk add --no-cache build-base >/dev/null && ${rocksdbLibraryCommand(output).mkString(" ")} && $check"
-        ),
-        repositoryRoot
-      )
-      writeRocksdbPlatformPackage(npmLibrdkafkaPackages.value, platform, output, library)
-    },
-    forgetStaleRocksdb := forgetStalePackage((Test / npmUpdate / crossTarget).value, baseDirectory.value, "rocksdb", rocksdbShimId),
-    rocksdbShimTest    := {
-      val script = (repositoryRoot / "scripts" / "rocksdb-shim-test.sh").getAbsolutePath
-      runCommand(
-        streams.value.log,
-        Seq(script, sharedRocksdb.value.getAbsolutePath, prepareRocksdb.value.getAbsolutePath, rocksdbRelease, rocksdbShimId),
-        repositoryRoot
-      )
-    },
+    librdkafka.jsSettings(nodeVersion, koffiVersion),
+    rocksdb.jsSettings(nodeVersion, koffiVersion),
     // The tests ask for the local copies beside the published versions, and the resolutions settle those conflicts in their favour.
     Test / npmResolutions := Map(
       "@xkafka/librdkafka" -> s"file:${npmLibrdkafkaLocal.value.getAbsolutePath}",
@@ -1214,101 +783,9 @@ lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
     // identity is removed along with the locks that name it.
     Test / npmUpdate := (Test / npmUpdate).dependsOn(npmLibrdkafka, forgetStaleLibrdkafka, npmRocksdb, forgetStaleRocksdb).value,
     // The identities of the libraries this build was made with, which the loaded libraries must report, and the RocksDB release.
-    buildInfoKeys ++= Seq[BuildInfoKey]("shim" -> librdkafkaShimId, "rocksdbShim" -> rocksdbShimId)
+    buildInfoKeys ++= Seq[BuildInfoKey]("shim" -> librdkafka.shimId, "rocksdbShim" -> rocksdb.shimId)
   )
-  .nativeSettings(
-    librdkafkaPrefix  := sys.env.get("XKAFKA_LIBRDKAFKA_PREFIX").fold(target.value / s"librdkafka-$librdkafkaVersion")(file),
-    prepareLibrdkafka := {
-      val log         = streams.value.log
-      val prefix      = librdkafkaPrefix.value
-      val header      = prefix / "include" / "librdkafka" / "rdkafka.h"
-      val library     = prefix / "lib" / "librdkafka.a"
-      val buildMarker = prefix / ".xkafka-static-build-v3"
-
-      if (sys.env.contains("XKAFKA_LIBRDKAFKA_PREFIX")) {
-        if (!header.isFile || !library.isFile)
-          sys.error(s"XKAFKA_LIBRDKAFKA_PREFIX does not contain librdkafka: $prefix")
-      } else if (!header.isFile || !library.isFile || !buildMarker.isFile) {
-        val buildRoot = target.value / "librdkafka-build"
-        val source    = buildRoot / "source"
-
-        def run(command: Seq[String], directory: File): Unit = runCommand(log, command, directory)
-
-        IO.delete(source)
-        IO.createDirectory(source)
-        run(Seq("tar", "-xzf", fetchLibrdkafka(log).getAbsolutePath, "--strip-components=1", "-C", source.getAbsolutePath), buildRoot)
-        val prefixes      = homebrewPrefixes
-        val includeFlags  = prefixes.map(prefix => s"-I${prefix.getAbsolutePath}/include")
-        val libraryFlags  = prefixes.map(prefix => s"-L${prefix.getAbsolutePath}/lib")
-        val pkgConfigPath = prefixes.map(prefix => s"${prefix.getAbsolutePath}/lib/pkgconfig") ++ sys.env.get("PKG_CONFIG_PATH")
-
-        // Homebrew's default OpenSSL is 4, which lacks the engine API librdkafka calls, so OpenSSL 3's pkg-config files have to come first.
-        runCommand(
-          log,
-          Seq(
-            "./configure",
-            s"--prefix=${prefix.getAbsolutePath}",
-            "--enable-static",
-            "--enable-ssl",
-            "--enable-zlib",
-            "--enable-zstd",
-            "--disable-gssapi",
-            "--disable-curl",
-            "--disable-lz4-ext",
-            ("--CPPFLAGS=-Drwlock_init=xkafka_librdkafka_rwlock_init" +: includeFlags).mkString(" ")
-          ) ++ (if (libraryFlags.isEmpty) Nil else Seq(s"--LDFLAGS=${libraryFlags.mkString(" ")}")),
-          source,
-          (if (pkgConfigPath.isEmpty) Nil else Seq("PKG_CONFIG_PATH" -> pkgConfigPath.mkString(":"))): _*
-        )
-        run(
-          Seq(
-            "make",
-            "-C",
-            "src",
-            s"-j${java.lang.Runtime.getRuntime.availableProcessors()}"
-          ),
-          source
-        )
-        run(Seq("make", "-C", "src", "install"), source)
-        IO.touch(buildMarker)
-      }
-
-      val staticLinkDirectory = target.value / "librdkafka-static-link"
-      IO.createDirectory(staticLinkDirectory)
-      IO.copyFile(library, staticLinkDirectory / "librdkafka.a")
-
-      prefix
-    },
-    prepareRocksdb := rocksdbLibrary(rocksdbJar.value, hostNpmPlatform),
-    // A Native program finds the RocksDB library where XKAFKA_ROCKSDB_LIBRARY says, so the tests name the one extracted for this platform.
-    Test / envVars += "XKAFKA_ROCKSDB_LIBRARY" -> prepareRocksdb.value.getAbsolutePath,
-    Compile / nativeLink                       := (Compile / nativeLink).dependsOn(prepareLibrdkafka).value,
-    Test / nativeLink                          := (Test / nativeLink).dependsOn(prepareLibrdkafka).value,
-    nativeConfig                               := {
-      val config = nativeConfig.value
-      val prefix = librdkafkaPrefix.value
-      // The static librdkafka archive leaves TLS and compression symbols undefined, so the final link needs
-      // the system libraries it was built against. GNU ld resolves archives left to right and drops members
-      // nothing has referenced yet, so librdkafka has to precede them; ld64 resolves across all inputs and
-      // does not care, which is why this only shows up on Linux.
-      //
-      // Homebrew also links OpenSSL 4 into its shared library directory, which the link searches first, and OpenSSL 4 lacks the engine API
-      // librdkafka calls. On macOS the OpenSSL librdkafka was built against is therefore named by path.
-      val prefixes = homebrewPrefixes
-      val openSsl  = prefixes.find(_.getName == "openssl@3") match {
-        case Some(prefix) => Seq("libssl", "libcrypto").map(name => s"${prefix.getAbsolutePath}/lib/$name.dylib")
-        case None         => Seq("-lssl", "-lcrypto")
-      }
-      //
-      // Scala Native's own search paths include Homebrew's shared directories, where OpenSSL 4 is, so these prefixes come first: the shim then
-      // compiles against OpenSSL 3's headers and its own `-lcrypto` finds OpenSSL 3, the release librdkafka was built against.
-      val searchPaths = s"-L${(target.value / "librdkafka-static-link").getAbsolutePath}" +:
-        prefixes.map(prefix => s"-L${prefix.getAbsolutePath}/lib")
-      config
-        .withCompileOptions((prefix +: prefixes).map(directory => s"-I${directory.getAbsolutePath}/include") ++ _)
-        .withLinkingOptions(options => searchPaths ++ options ++ ("-lrdkafka" +: openSsl) ++ Seq("-lz", "-lzstd"))
-    }
-  )
+  .nativeSettings(librdkafka.nativeSettings, rocksdb.nativeSettings)
   .jvmSettings(
     libraryDependencies ++= Seq(
       "org.apache.kafka" % "kafka-clients" % kafkaClientsVersion,
@@ -1360,15 +837,16 @@ lazy val sbtCodegen = project
     scriptedSbt := (if (scalaBinaryVersion.value == "2.12") "1.13.1" else "2.1.0"),
     scriptedLaunchOpts ++= Seq("-Xmx2g", s"-Dplugin.version=${version.value}"),
     scriptedBufferLog    := false,
-    scriptedDependencies := scriptedDependencies
-      .dependsOn(
-        kernel.jvm / publishLocal,
-        schemaRegistry.jvm / publishLocal,
-        avro.jvm / publishLocal,
-        jsonSchema.jvm / publishLocal,
-        codegen / publishLocal
-      )
-      .value,
+    scriptedDependencies :=
+      scriptedDependencies
+        .dependsOn(
+          kernel.jvm / publishLocal,
+          schemaRegistry.jvm / publishLocal,
+          avro.jvm / publishLocal,
+          jsonSchema.jvm / publishLocal,
+          codegen / publishLocal
+        )
+        .value,
     // The plugin runs the xkafka-codegen of its own version.
     Compile / sourceGenerators += Def.task {
       val file = (Compile / sourceManaged).value / "xkafka" / "sbtcodegen" / "PluginVersion.scala"
