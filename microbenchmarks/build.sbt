@@ -6,12 +6,15 @@
 // The xkafka release measured, from Maven Central, or one published locally with `sbt publishLocal`.
 val xkafkaVersion = sys.env.getOrElse("XKAFKA_VERSION", "0.8.0")
 
+// Formatted as the rest of the repository.
+ThisBuild / scalafmtConfig := (ThisBuild / baseDirectory).value.getParentFile / ".scalafmt.conf"
+
 lazy val microbenchmarks = projectMatrix
   .in(file("."))
   .enablePlugins(JmhPlugin)
   .settings(
-    name                := "xkafka-microbenchmarks",
-    publish / skip      := true,
+    name                                          := "xkafka-microbenchmarks",
+    publish / skip                                := true,
     libraryDependencies += "io.github.pmbmegalom" %% "xkafka-client" % xkafkaVersion
   )
   .jvmPlatform(Seq("3.9.0"))

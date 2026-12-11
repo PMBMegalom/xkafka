@@ -390,7 +390,7 @@ jobs:
         if: steps.dependency-cache.outputs.cache-hit != 'true'
         run: |
           cd microbenchmarks
-          sbt --server --batch update microbenchmarksJS/scalaJSLinkerImpl
+          sbt --server --batch update microbenchmarksJS/scalaJSLinkerImpl scalafmtSbtCheck
 
       - name: Save the build's dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'
@@ -1046,6 +1046,11 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: build.sbt
+
+      - name: Check the microbenchmarks' formatting
+        run: |
+          cd microbenchmarks
+          sbt --server --batch scalafmtCheckAll scalafmtSbtCheck
 
       - name: Run each microbenchmark once on every platform
         run: |

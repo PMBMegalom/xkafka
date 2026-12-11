@@ -208,8 +208,8 @@ object CI {
                 ),
                 WorkflowStep.Run(
                   // Against the xkafka release the build names by default, whose libraries are nearly all this build's. The Scala.js linker is
-                  // fetched only once something links, which `update` does not.
-                  List("cd microbenchmarks", "sbt --server --batch update microbenchmarksJS/scalaJSLinkerImpl"),
+                  // fetched only once something links, and the formatter once something is checked, which `update` does neither of.
+                  List("cd microbenchmarks", "sbt --server --batch update microbenchmarksJS/scalaJSLinkerImpl scalafmtSbtCheck"),
                   name = Some("Resolve the microbenchmarks' build"),
                   cond = missing
                 ),
@@ -449,6 +449,10 @@ object CI {
         steps =
           githubWorkflowJobSetup.value.toList ++ List(
             setupNode,
+            WorkflowStep.Run(
+              List("cd microbenchmarks", "sbt --server --batch scalafmtCheckAll scalafmtSbtCheck"),
+              name = Some("Check the microbenchmarks' formatting")
+            ),
             WorkflowStep.Run(
               // Each benchmark once, briefly, against this build: too short to measure, but long enough to fail where a benchmark no longer builds
               // or no longer does the work it says it measures.
