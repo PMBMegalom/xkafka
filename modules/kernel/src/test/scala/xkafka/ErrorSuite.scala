@@ -153,3 +153,15 @@ final class ErrorSuite extends FunSuite:
       "1 topics are not yet served by the leaders of their partitions: Kafka backend failure [UnknownLeaderEpoch]: Broker: Leader epoch is newer than broker epoch"
     )
     assertEquals(error.getCause, refused)
+
+  test("a commit that failed every attempt says why in its message, as well as in its cause"):
+    val refused = new KafkaException.BackendFailure("Broker: Request timed out", Some(ErrorCode.RequestTimedOut))
+    val error   =
+      new KafkaException.CommitFailed(
+        3,
+        Map(TopicPartition(Topic.from("events").toOption.get, Partition.from(0).toOption.get) -> Offset.from(5L).toOption.get),
+        refused
+      )
+
+    assertEquals(error.getMessage, "committing 1 offsets failed after 3 attempts: Kafka backend failure [RequestTimedOut]: Broker: Request timed out")
+    assertEquals(error.getCause, refused)
