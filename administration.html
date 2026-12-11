@@ -107,6 +107,7 @@
 
   <ul class="nav-list">
     <li class="level1 nav-leaf"><a href="#what-it-does">What it does</a></li>
+    <li class="level1 nav-leaf"><a href="#waiting-for-new-partitions">Waiting for new partitions</a></li>
     <li class="level1 nav-leaf"><a href="#cluster-and-topics">Cluster and topics</a></li>
     <li class="level1 nav-leaf"><a href="#deleting-records">Deleting records</a></li>
     <li class="level1 nav-node"><a href="#topic-configuration">Topic configuration</a></li>
@@ -143,10 +144,13 @@
         <h2 id="what-it-does" class="section"><a class="anchor-link left" href="#what-it-does"><i class="icofont-laika link">&#xef71;</i></a>What it does</h2>
         <ul>
           <li><code>createTopics</code> creates each topic with the partitions, replication factor, and
-          configuration given, and fails if one already exists.</li>
+          configuration given, and fails if one already exists. It returns once every
+          partition is ready to write to. See <a href="#waiting-for-new-partitions">Waiting for new partitions</a>.</li>
           <li><code>deleteTopics</code> deletes each topic, and fails if one does not exist.</li>
           <li><code>createPartitions</code> grows a topic to a new total partition count, and fails
-          if the topic already has that many or more.</li>
+          if the topic already has that many or more. It too returns once every
+          partition is ready to write to.</li>
+          <li><code>awaitTopics</code> waits until every partition of each topic is ready to write to.</li>
           <li><code>describeCluster</code> reports the cluster&#39;s id, its brokers, and its controller.</li>
           <li><code>describeTopics</code> reports each topic&#39;s id, its partitions, and where their replicas are. See <a href="#cluster-and-topics">Cluster and topics</a>.</li>
           <li><code>deleteRecords</code> deletes each partition&#39;s records below an offset. See <a href="#deleting-records">Deleting records</a>.</li>
@@ -174,6 +178,31 @@
           <p>Creating, growing and deleting topics take a moment to reach every broker, so
           describing a topic right afterwards can still show the old state.</p>
         </div>
+        
+        <h2 id="waiting-for-new-partitions" class="section"><a class="anchor-link left" href="#waiting-for-new-partitions"><i class="icofont-laika link">&#xef71;</i></a>Waiting for new partitions</h2>
+        <p>A new partition takes a moment to be ready, and a producer that writes to it
+        before then can lose records. So <code>createTopics</code> and <code>createPartitions</code> return
+        only once each partition&#39;s leader answers for it, which they find out by asking
+        it for the partition&#39;s latest offset. That needs permission to describe the
+        topics, as well as to create them or add partitions.</p>
+        <p>Where the partitions are not all ready within the admin client&#39;s 30 second
+        timeout, or the wait fails for another reason, such as having no permission to
+        describe the topics, the call fails with <code>KafkaException.TopicsNotServed</code>. Its
+        message ends with why, and its cause is that refusal. The topics or partitions were created all the same, so trying
+        the call again fails as they already exist; wait for them with <code>awaitTopics</code>
+        instead:</p>
+        <pre class="keep-together pdf epub"><code class="nohighlight"><span class="keyword">import</span><span> </span><span class="identifier">cats</span><span>.</span><span class="identifier">data</span><span>.</span><span class="type-name">NonEmptySet</span><span>
+</span><span class="keyword">import</span><span> </span><span class="identifier">cats</span><span>.</span><span class="identifier">effect</span><span>.</span><span class="type-name">IO</span><span>
+
+</span><span class="keyword">import</span><span> </span><span class="identifier">xkafka</span><span>.*
+
+</span><span class="comment">// Creates the topic, and where it was created but is not ready yet, waits for it once more
+</span><span class="keyword">def</span><span> </span><span class="declaration-name">create</span><span>(</span><span class="identifier">admin</span><span>: </span><span class="type-name">KafkaAdminClient</span><span>[</span><span class="type-name">IO</span><span>], </span><span class="identifier">newTopic</span><span>: </span><span class="type-name">NewTopic</span><span>): </span><span class="type-name">IO</span><span>[</span><span class="type-name">Unit</span><span>] =
+  </span><span class="identifier">admin</span><span>.</span><span class="identifier">createTopics</span><span>(</span><span class="type-name">NonEmptySet</span><span>.</span><span class="identifier">one</span><span>(</span><span class="identifier">newTopic</span><span>)).</span><span class="identifier">recoverWith</span><span>:
+    </span><span class="keyword">case</span><span> </span><span class="identifier">_</span><span>: </span><span class="type-name">KafkaException</span><span>.</span><span class="type-name">TopicsNotServed</span><span> =&gt; </span><span class="identifier">admin</span><span>.</span><span class="identifier">awaitTopics</span><span>(</span><span class="type-name">NonEmptySet</span><span>.</span><span class="identifier">one</span><span>(</span><span class="identifier">newTopic</span><span>.</span><span class="identifier">topic</span><span>))</span></code></pre>
+        <p><code>awaitTopics</code> also waits for topics something else created. It fails with
+        <code>KafkaException.TopicsNotServed</code> in the same way, including for a topic the
+        cluster does not have.</p>
         
         <h2 id="cluster-and-topics" class="section"><a class="anchor-link left" href="#cluster-and-topics"><i class="icofont-laika link">&#xef71;</i></a>Cluster and topics</h2>
         <p><code>describeCluster</code> returns the cluster&#39;s id, each of its brokers with the host

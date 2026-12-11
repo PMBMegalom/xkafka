@@ -208,8 +208,9 @@
   </span><span class="keyword">case</span><span> </span><span class="identifier">failure</span><span>: </span><span class="type-name">KafkaException</span><span>.</span><span class="type-name">BackendFailure</span><span> </span><span class="keyword">if</span><span> </span><span class="identifier">failure</span><span>.</span><span class="identifier">retriable</span><span>.</span><span class="identifier">contains</span><span>(</span><span class="boolean-literal">true</span><span>) =&gt; </span><span class="identifier">retry</span><span>
   </span><span class="keyword">case</span><span> </span><span class="identifier">failure</span><span>                                                                    =&gt; </span><span class="identifier">giveUp</span><span>(</span><span class="identifier">failure</span><span>)</span></code></pre>
         <p><code>ErrorCode.retriable</code> is true for a network failure, a timed out request, an
-        unavailable broker, a partition whose leader is unavailable or has moved, an
-        unavailable, loading or moved coordinator, and a rebalance in progress.</p>
+        unavailable broker, a partition whose leader is unavailable or has moved, a
+        leader epoch the broker and the client do not agree on yet, an unavailable,
+        loading or moved coordinator, and a rebalance in progress.</p>
         
         <h2 id="matching-on-error-codes" class="section"><a class="anchor-link left" href="#matching-on-error-codes"><i class="icofont-laika link">&#xef71;</i></a>Matching on error codes</h2>
         <p>The named <code>ErrorCode</code> cases are Kafka protocol errors, which every broker
