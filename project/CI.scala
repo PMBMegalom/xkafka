@@ -182,6 +182,9 @@ object CI {
               val missing = Some(s"steps.$dependencyCacheId.outputs.cache-hit != 'true'")
               List(
                 dependencyCache("restore", "Look for the build's dependencies", "lookup-only" -> "true").withId(Some(dependencyCacheId)),
+                // A change to the build files misses the cache, and without a start the job fetched every dependency again, which Maven Central
+                // refused in part with 429s. It starts from the dependencies last saved instead, and fetches only what changed.
+                dependencyCache("restore", "Start from the dependencies last saved", "restore-keys" -> "sbt-dependencies-").withCond(missing),
                 WorkflowStep.Sbt(resolveDependencies, name = Some("Resolve the build's dependencies"), cond = missing),
                 WorkflowStep.Run(
                   List(

@@ -355,6 +355,18 @@ jobs:
           key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
           lookup-only: true
 
+      - name: Start from the dependencies last saved
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/coursier/v1
+            ~/.sbt
+            !~/.sbt/**/*.lock
+            target/downloads
+          key: sbt-dependencies-${{ hashFiles('**/*.sbt', '**/project/build.properties', '**/project/*.scala', '.scalafmt.conf') }}
+          restore-keys: sbt-dependencies-
+
       - name: Resolve the build's dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'
         run: sbt +update streamsFixture/update docs/update scalafmtSbtCheck kernelJVM/scalaCompilerBridgeBinaryJar sbtCodegen/compile Test/managedSources rootJS/scalaJSLinkerImpl clientJS/librdkafkaArchive mimaPreviousClassfiles +sbtCodegen/mimaPreviousClassfiles
