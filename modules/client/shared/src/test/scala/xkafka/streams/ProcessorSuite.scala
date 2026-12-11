@@ -546,6 +546,15 @@ final class ProcessorSuite extends CatsEffectSuite:
       assertEquals(written.flatMap(_.key.map(_.toVector)), Vector("a".getBytes.toVector ++ Vector[Byte](0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0)))
       assertEquals(written.map(_.timestamp), Vector(2000L))
 
+  test("a window store's changelog key holds the window's start in all eight bytes, as a time of today needs"):
+    for
+      task <- taskOf(windowed((kept, record) => kept.put(record.key, 5L, Timestamp.fromEpochMillis(1700000000000L)).as(Nil)))
+      read <- task.process(TaskState.empty, input("a", "x", 2000L), 0L)
+    yield assertEquals(
+      changelog(read._2).flatMap(_.key.map(_.toVector)),
+      Vector("a".getBytes.toVector ++ Vector[Byte](0, 0, 1, -117, -49, -27, 104, 0, 0, 0, 0, 0))
+    )
+
   test("writes to a window store at the same moment are all kept"):
     val starts = (1 to 50).toList.map(n => Timestamp.fromEpochMillis(n * 100L))
     for
@@ -653,6 +662,15 @@ final class ProcessorSuite extends CatsEffectSuite:
         Vector("a".getBytes.toVector ++ Vector[Byte](0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 16))
       )
       assertEquals(written.map(_.timestamp), Vector(2000L))
+
+  test("a session store's changelog key holds the session's end and start in all eight bytes each, as times of today need"):
+    for
+      task <- taskOf(sessioned((kept, record) => kept.put(visit(record.key, 1700000000000L, 1700000000000L + 255L), 5L).as(Nil)))
+      read <- task.process(TaskState.empty, input("a", "x", 2000L), 0L)
+    yield assertEquals(
+      changelog(read._2).flatMap(_.key.map(_.toVector)),
+      Vector("a".getBytes.toVector ++ Vector[Byte](0, 0, 1, -117, -49, -27, 104, -1, 0, 0, 1, -117, -49, -27, 104, 0))
+    )
 
   test("a session that ends before it starts fails the record, by a put or a remove, naming the store, and is not written"):
     def failing(use: SessionStore[IO, String, Long] => IO[Unit]) =
