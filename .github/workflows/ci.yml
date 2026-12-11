@@ -362,8 +362,8 @@ jobs:
       - name: Resolve sbt 2 for the plugin's scripted builds
         if: steps.dependency-cache.outputs.cache-hit != 'true'
         run: |
-          mkdir -p target/sbt2-dependencies/project
-          cd target/sbt2-dependencies
+          mkdir -p "$RUNNER_TEMP/sbt2-dependencies/project"
+          cd "$RUNNER_TEMP/sbt2-dependencies"
           echo 'sbt.version=2.1.2' > project/build.properties
           echo 'scalaVersion := "3.9.0"' > build.sbt
           sbt --server --batch compile

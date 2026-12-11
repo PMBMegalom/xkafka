@@ -183,8 +183,10 @@ object CI {
                 WorkflowStep.Sbt(resolveDependencies, name = Some("Resolve the build's dependencies"), cond = missing),
                 WorkflowStep.Run(
                   List(
-                    "mkdir -p target/sbt2-dependencies/project",
-                    "cd target/sbt2-dependencies",
+                    // Outside the workspace: the cache key hashes the workspace's build files, so a build written into it would change the key
+                    // the dependencies are saved under from the one every other job restores.
+                    """mkdir -p "$RUNNER_TEMP/sbt2-dependencies/project"""",
+                    """cd "$RUNNER_TEMP/sbt2-dependencies"""",
                     s"echo 'sbt.version=$sbt2Version' > project/build.properties",
                     s"""echo 'scalaVersion := "${scalaVersion.value}"' > build.sbt""",
                     // sbt 2 otherwise starts a server in the background and returns before it has fetched everything.
