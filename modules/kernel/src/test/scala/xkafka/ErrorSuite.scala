@@ -143,3 +143,13 @@ final class ErrorSuite extends FunSuite:
 
     assertEquals(error.detail, "negative offset")
     assertEquals(error.getMessage, "Kafka backend returned an invalid response: negative offset")
+
+  test("topics not served say why in their message, as well as in their cause"):
+    val refused = new KafkaException.BackendFailure("Broker: Leader epoch is newer than broker epoch", Some(ErrorCode.UnknownLeaderEpoch))
+    val error   = new KafkaException.TopicsNotServed(Set(Topic.from("events").toOption.get), refused)
+
+    assertEquals(
+      error.getMessage,
+      "1 topics are not yet served by the leaders of their partitions: Kafka backend failure [UnknownLeaderEpoch]: Broker: Leader epoch is newer than broker epoch"
+    )
+    assertEquals(error.getCause, refused)

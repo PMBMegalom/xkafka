@@ -249,7 +249,7 @@ object KafkaException:
     * again.
     */
   final class TopicsNotServed(val topics: Set[Topic], cause: Throwable)
-      extends KafkaException(s"${topics.size} topics are not yet served by the leaders of their partitions", cause)
+      extends KafkaException(s"${topics.size} topics are not yet served by the leaders of their partitions: ${cause.getMessage}", cause)
 
   /** An operation the portable API cannot carry out with what it was given. */
   final class Unsupported(val detail: String) extends KafkaException(detail)

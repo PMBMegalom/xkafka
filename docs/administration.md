@@ -69,7 +69,7 @@ topics, as well as to create them or add partitions.
 Where the partitions are not all ready within the admin client's 30 second
 timeout, or the wait fails for another reason, such as having no permission to
 describe the topics, the call fails with `KafkaException.TopicsNotServed`. Its
-cause says why. The topics or partitions were created all the same, so trying
+message ends with why, and its cause is that refusal. The topics or partitions were created all the same, so trying
 the call again fails as they already exist; wait for them with `awaitTopics`
 instead:
 
