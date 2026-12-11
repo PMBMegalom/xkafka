@@ -131,6 +131,14 @@ enum ErrorCode derives CanEqual:
     */
   case InvalidConfiguration
 
+  /** The broker does not know the partition's leader epoch the client asked with yet, as for a moment after a new leader is elected or a topic is
+    * created.
+    */
+  case UnknownLeaderEpoch
+
+  /** The client asked with a leader epoch older than the broker's, so what it knows of the partition's leader is out of date. */
+  case FencedLeaderEpoch
+
   /** A code none of the other cases names, as the platform's client reported it. */
   case Other(value: Int)
 
@@ -142,7 +150,7 @@ object ErrorCode:
     def retriable: Boolean =
       code match
         case NetworkException | RequestTimedOut | LeaderNotAvailable | NotLeaderOrFollower | BrokerNotAvailable | CoordinatorNotAvailable |
-            NotCoordinator | CoordinatorLoadInProgress | RebalanceInProgress => true
+            NotCoordinator | CoordinatorLoadInProgress | RebalanceInProgress | UnknownLeaderEpoch | FencedLeaderEpoch => true
         case _ => false
 
   private val protocol: Map[Int, ErrorCode] =
@@ -170,6 +178,8 @@ object ErrorCode:
       35  -> UnsupportedVersion,         // UNSUPPORTED_VERSION
       40  -> InvalidConfiguration,       // INVALID_CONFIG
       68  -> NonEmptyGroup,              // NON_EMPTY_GROUP
+      74  -> FencedLeaderEpoch,          // FENCED_LEADER_EPOCH
+      75  -> UnknownLeaderEpoch,         // UNKNOWN_LEADER_EPOCH
       69  -> GroupIdNotFound,            // GROUP_ID_NOT_FOUND
       86  -> GroupSubscribedToTopic,     // GROUP_SUBSCRIBED_TO_TOPIC
       47  -> InvalidProducerEpoch,       // INVALID_PRODUCER_EPOCH

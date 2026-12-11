@@ -64,8 +64,9 @@ action.handleErrorWith:
 ```
 
 `ErrorCode.retriable` is true for a network failure, a timed out request, an
-unavailable broker, a partition whose leader is unavailable or has moved, an
-unavailable, loading or moved coordinator, and a rebalance in progress.
+unavailable broker, a partition whose leader is unavailable or has moved, a
+leader epoch the broker and the client do not agree on yet, an unavailable,
+loading or moved coordinator, and a rebalance in progress.
 
 ## Matching on error codes
 

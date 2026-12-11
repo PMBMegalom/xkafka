@@ -67,6 +67,11 @@ final class ErrorSuite extends FunSuite:
     assertEquals(ErrorCode.fromProtocol(68), ErrorCode.NonEmptyGroup)
     assertEquals(ErrorCode.fromProtocol(86), ErrorCode.GroupSubscribedToTopic)
     assert(!ErrorCode.NonEmptyGroup.retriable && !ErrorCode.GroupSubscribedToTopic.retriable)
+    // Leader epochs the client and broker do not agree on yet, which Kafka retries, as librdkafka's ListOffsets meets just after a topic is created.
+    assertEquals(ErrorCode.fromProtocol(75), ErrorCode.UnknownLeaderEpoch)
+    assertEquals(ErrorCode.fromLibrdkafka(75), ErrorCode.UnknownLeaderEpoch)
+    assertEquals(ErrorCode.fromProtocol(74), ErrorCode.FencedLeaderEpoch)
+    assert(ErrorCode.UnknownLeaderEpoch.retriable && ErrorCode.FencedLeaderEpoch.retriable)
 
   test("librdkafka client-side codes map onto the portable ones"):
     assertEquals(ErrorCode.fromLibrdkafka(-195), ErrorCode.NetworkException)
