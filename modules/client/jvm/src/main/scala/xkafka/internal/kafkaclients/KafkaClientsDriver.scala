@@ -754,8 +754,8 @@ private[xkafka] final class KafkaClientsDriver[F[_]](clients: JavaClients)(using
       record.topic.value,
       record.partition.map(value => Int.box(value.value)).orNull,
       record.timestamp.map(value => Long.box(value.epochMillis)).orNull,
-      record.key.map(_.toArray).orNull,
-      record.value.map(_.toArray).orNull,
+      record.key.map(Bytes.array).orNull,
+      record.value.map(Bytes.array).orNull,
       headers
     )
 
