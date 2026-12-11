@@ -297,15 +297,34 @@ final class DriverClientSuite extends CatsEffectSuite:
             _       <- consumer.records.take(1).compile.drain *> fake.until(_.contains("unassign")).timeout(10.seconds)
           yield assertEquals(stalled, 0)
 
-  test("a record whose topic or offset the backend reported invalid fails the stream as an invalid backend answer"):
+  test("a record whose topic or offset the backend reported invalid fails the stream as an invalid backend answer, before it is deserialized"):
+    // Deserializing through an effect of its own, which the consumer cannot read a poll at once with, and failing on every record.
+    val effectful = Deserializer.instance[IO, String]((topic, headers, read) => Deserializer.utf8[IO].deserialize(topic, headers, read))
+    val failing   = Serde.long[IO].deserializer.map(_.toString)
+    val each      = List(consumerSettings, reading(effectful, effectful), reading(Deserializer.utf8[IO], failing))
     // With fencing, a record of a partition the consumer was never assigned is dropped before it is decoded, so the bad name is read without it.
-    List(("events", -5L, consumerSettings), ("not a topic", 0L, consumerSettings.withoutAssignmentFencing)).traverse_ { (topic, offset, settings) =>
+    each.flatMap(settings => List(("events", -5L, settings), ("not a topic", 0L, settings.withoutAssignmentFencing))).traverse_ {
+      (topic, offset, settings) =>
+        FakeDriver().flatMap: fake =>
+          new DriverClient[IO](fake).consumer(settings, topics).use: consumer =>
+            for
+              _       <- fake.assign *> fake.until(_.count(_ == "assign") == 1) *> fake.deliver(topic, offset)
+              outcome <- consumer.records.take(1).compile.lastOrError.timeout(10.seconds).attempt
+            yield assert(outcome.left.exists(_.isInstanceOf[KafkaException.InvalidBackendResponse]), s"$topic at $offset: $outcome")
+    }
+
+  test("a record its deserializers cannot read fails the stream alike whether they have an effect or not, as one that throws does"):
+    val long      = Serde.long[IO].deserializer.map(_.toString)
+    val effectful = Deserializer.instance[IO, String]((topic, headers, read) => long.deserialize(topic, headers, read))
+    val throwing  = Deserializer.utf8[IO].map[String](_ => throw new IllegalStateException("bad"))
+    val held      = "a long is 8 bytes, but a record of topic 'events' held 1"
+    List(long -> held, effectful -> held, throwing -> "bad").traverse_ { (value, expected) =>
       FakeDriver().flatMap: fake =>
-        new DriverClient[IO](fake).consumer(settings, topics).use: consumer =>
+        new DriverClient[IO](fake).consumer(reading(Deserializer.utf8[IO], value), topics).use: consumer =>
           for
-            _       <- fake.assign *> fake.until(_.count(_ == "assign") == 1) *> fake.deliver(topic, offset)
+            _       <- fake.assign *> fake.until(_.count(_ == "assign") == 1) *> fake.deliver(0L)
             outcome <- consumer.records.take(1).compile.lastOrError.timeout(10.seconds).attempt
-          yield assert(outcome.left.exists(_.isInstanceOf[KafkaException.InvalidBackendResponse]), s"$topic at $offset: $outcome")
+          yield assertEquals(outcome.void.leftMap(_.getMessage), Left(expected))
     }
 
   test("records polled but not yet handed out when the consumer seeks are not handed out after the seek, as no record fetched before it is"):
@@ -907,6 +926,8 @@ final class DriverClientSuite extends CatsEffectSuite:
       assert(lookups < 3, lookups)
 
   private val group = ConsumerGroup.from("fake").toOption.get
+
+  private def reading[K, V](key: Deserializer[IO, K], value: Deserializer[IO, V]) = ConsumerSettings.from(client, group, key, value).toOption.get
 
   private val eventsZero = TopicPartition(events, Partition.from(0).toOption.get)
 

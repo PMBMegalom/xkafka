@@ -67,6 +67,27 @@ final class SerdeSuite extends FunSuite:
     same(utf8.option, None)
     assertEquals(Serializer.instance[ThrowableOr, String]((topic, headers, value) => utf8.serialize(topic, headers, value)).pureSerialize, None)
 
+  test("this library's deserializers read as they deserialize, without an effect, through mapK, map and option, failing alike; instance's have one"):
+    def same[A](deserializer: Deserializer[ThrowableOr, A], read: Option[Chunk[Byte]]) =
+      assertEquals(
+        deserializer.pureDeserialize.map(pure => pure(topic, Headers.empty, read).left.map(_.getMessage)),
+        Some(deserializer.deserialize(topic, Headers.empty, read).left.map(_.getMessage))
+      )
+    val utf8 = Deserializer.utf8[ThrowableOr]
+    val long = Serde.long[ThrowableOr].deserializer
+    val abc  = Some(Chunk.array("abc".getBytes))
+    same(Deserializer.bytes[ThrowableOr], abc)
+    same(Deserializer.bytes[ThrowableOr], None)
+    same(utf8, abc)
+    same(long, Some(Chunk.array(java.nio.ByteBuffer.allocate(8).putLong(42L).array)))
+    same(long, abc)
+    same(long, None)
+    same(utf8.mapK(FunctionK.id[ThrowableOr]), abc)
+    same(utf8.map(_.length), abc)
+    same(utf8.option, abc)
+    same(utf8.option, None)
+    assertEquals(Deserializer.instance[ThrowableOr, String]((topic, headers, read) => utf8.deserialize(topic, headers, read)).pureDeserialize, None)
+
   test("Serializer is contravariant in its input"):
     val serializer = Serializer.instance[Option, Int]((_, _, value) => Some(Some(Chunk.singleton(value.toByte))))
     val strings    = Contravariant[[A] =>> Serializer[Option, A]].contramap(serializer)((value: String) => value.length)

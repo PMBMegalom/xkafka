@@ -98,17 +98,28 @@ trait Deserializer[F[_], A]:
 
   def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[A]
 
+  /** How it reads a value where it does so without an effect, as this library's own deserializers do, so that a poll's records can be read in one
+    * step; a deserializer whose `deserialize` has an effect has none.
+    */
+  private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]] = None
+
   final def mapK[G[_]](fk: FunctionK[F, G]): Deserializer[G, A] =
-    Deserializer.instance((topic, headers, bytes) => fk(self.deserialize(topic, headers, bytes)))
+    new Deserializer[G, A]:
+      override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): G[A] = fk(self.deserialize(topic, headers, bytes))
+      override private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]] = self.pureDeserialize
 
   final def option(using F: Applicative[F]): Deserializer[F, Option[A]] =
-    Deserializer.instance:
-      case (topic, headers, bytes @ Some(_)) => F.map(self.deserialize(topic, headers, bytes))(Some(_))
-      case (_, _, None)                      => F.pure(None)
+    new Deserializer[F, Option[A]]:
+      override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[Option[A]] =
+        if bytes.isEmpty then F.pure(None) else F.map(self.deserialize(topic, headers, bytes))(Some(_))
+      override private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, Option[A]]] =
+        self.pureDeserialize.map(read => (topic, headers, bytes) => if bytes.isEmpty then Right(None) else read(topic, headers, bytes).map(Some(_)))
 
   final def map[B](f: A => B)(using F: Functor[F]): Deserializer[F, B] =
     new Deserializer[F, B]:
       override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[B] = F.map(self.deserialize(topic, headers, bytes))(f)
+      override private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, B]] =
+        self.pureDeserialize.map(read => (topic, headers, bytes) => read(topic, headers, bytes).map(f))
 
 object Deserializer:
   final class NullValueException(val topic: Topic) extends RuntimeException(s"cannot deserialize a null value from topic '${topic.value}'")
@@ -125,8 +136,15 @@ object Deserializer:
     new Deserializer[F, A]:
       override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[A] = f(topic, headers, bytes)
 
-  def bytes[F[_]](using F: ApplicativeThrow[F]): Deserializer[F, Chunk[Byte]] =
-    instance((topic, _, value) => F.fromOption(value, new NullValueException(topic)))
+  def bytes[F[_]: ApplicativeThrow]: Deserializer[F, Chunk[Byte]] = pure((topic, _, value) => value.toRight(new NullValueException(topic)))
+
+  /** A deserializer that reads without an effect. */
+  private[xkafka] def pure[F[_], A](
+      read: (Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]
+  )(using F: ApplicativeThrow[F]): Deserializer[F, A] =
+    new Deserializer[F, A]:
+      override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[A] = F.fromEither(read(topic, headers, bytes))
+      override private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]] = Some(read)
 
   def utf8[F[_]: ApplicativeThrow]: Deserializer[F, String] = bytes[F].map(value => Bytes.read(value)(new String(_, _, _, StandardCharsets.UTF_8)))
 
@@ -151,10 +169,9 @@ object Serde:
   def long[F[_]](using F: ApplicativeThrow[F]): Serde[F, Long] =
     val serializer   = Serializer.bytes[F].contramap[Long](value => Chunk.array(ByteBuffer.allocate(8).putLong(value).array))
     val deserializer =
-      Deserializer.instance[F, Long]: (topic, _, value) =>
+      Deserializer.pure[F, Long]: (topic, _, value) =>
         value match
-          case Some(read) if read.size == 8 => F.pure(Bytes.read(read)(ByteBuffer.wrap(_, _, _).getLong))
-          case Some(read)                   => F
-              .raiseError(new IllegalArgumentException(s"a long is 8 bytes, but a record of topic '${topic.value}' held ${read.size}"))
-          case None => F.raiseError(new Deserializer.NullValueException(topic))
+          case Some(read) if read.size == 8 => Right(Bytes.read(read)(ByteBuffer.wrap(_, _, _).getLong))
+          case Some(read) => Left(new IllegalArgumentException(s"a long is 8 bytes, but a record of topic '${topic.value}' held ${read.size}"))
+          case None       => Left(new Deserializer.NullValueException(topic))
     Serde(serializer, deserializer)
