@@ -13,21 +13,20 @@ import fs2.concurrent.{Signal, SignallingRef}
 import microbench.*
 import xkafka.internal.driver.{PolledRecord, StartAt}
 import xkafka.internal.protocol.{OffsetCommitRequest, OffsetFetchRequest, StreamsGroup}
-import xkafka.internal.streams.{
-  Assignment, Engine, GroupMember, Member, MemberAction, MemberIdentity, TaskId, TaskOffsets, TaskStore
-}
+import xkafka.internal.streams.{Assignment, Engine, GroupMember, Member, MemberAction, MemberIdentity, TaskId, TaskOffsets, TaskStore}
 
 /** The streams engine running one task of each of the end-to-end benchmark's topologies, reading polls of records from memory and writing to it, with
-  * its stores in memory, committing every second as the end-to-end benchmark does: the time each record takes through the engine's loop, its task
-  * and its commits, without a broker or a client. It needs a runtime to run on, which Scala.js has no way to wait for.
+  * its stores in memory, committing every second as the end-to-end benchmark does: the time each record takes through the engine's loop, its task and
+  * its commits, without a broker or a client. It needs a runtime to run on, which Scala.js has no way to wait for.
   */
-@State(Scope.Thread)
-@BenchmarkMode(Array(Mode.AverageTime))
-@OutputTimeUnit(java.util.concurrent.TimeUnit.NANOSECONDS)
+@State(Scope.Thread) @BenchmarkMode(Array(Mode.AverageTime)) @OutputTimeUnit(java.util.concurrent.TimeUnit.NANOSECONDS)
 class EngineBenchmark:
-  @Param(Array("stateless", "counting", "windowed")) var topology: String = ""
-  @Param(Array("100")) var valueBytes: Int                                = 0
-  @Param(Array("1000")) var keys: Int                                     = 0
+  @Param(Array("stateless", "counting", "windowed"))
+  var topology: String = ""
+  @Param(Array("100"))
+  var valueBytes: Int = 0
+  @Param(Array("1000"))
+  var keys: Int = 0
 
   var polls: Queue[IO, List[PolledRecord]] = null
   var written: SignallingRef[IO, Long]     = null
@@ -36,7 +35,8 @@ class EngineBenchmark:
   var value: Chunk[Byte]                   = Chunk.empty
   var offset: Long                         = 0L
 
-  @Setup def setup(): Unit =
+  @Setup
+  def setup(): Unit =
     keyBytes = Array.tabulate(keys)(n => Chunk.array(s"key-$n".getBytes))
     value = Chunk.array(("x" * valueBytes).getBytes)
     offset = 0L
@@ -45,7 +45,8 @@ class EngineBenchmark:
         queue   <- Queue.unbounded[IO, List[PolledRecord]]
         count   <- SignallingRef[IO].of(0L)
         member  <- EngineBenchmark.member
-        running <- Engine.running(
+        running <-
+          Engine.running(
             "bench",
             Topologies.of(topology),
             member,
@@ -71,9 +72,11 @@ class EngineBenchmark:
     val wrote = processed.timeout(30.seconds).unsafeRunSync()
     if wrote != expected then throw new IllegalStateException(s"a batch of the $topology topology wrote $wrote records, not $expected")
 
-  @TearDown def tearDown(): Unit = release.unsafeRunSync()
+  @TearDown
+  def tearDown(): Unit = release.unsafeRunSync()
 
-  @Benchmark @OperationsPerInvocation(Batch) def batch(blackhole: Blackhole): Unit = blackhole.consume(processed.unsafeRunSync())
+  @Benchmark @OperationsPerInvocation(Batch)
+  def batch(blackhole: Blackhole): Unit = blackhole.consume(processed.unsafeRunSync())
 
   /** Hands the engine a batch of records in polls of the size a consumer polls by default, waits until it has written what they make, and gives how
     * many records that was, changelogs included.
@@ -101,13 +104,13 @@ object EngineBenchmark:
       new GroupMember[IO]:
         def changes: Stream[IO, MemberAction] =
           Stream.emit(MemberAction.Assign(1, Assignment(Set(TaskId("0", 0)), Set.empty, Set.empty), 1)) ++ Stream.never[IO]
-        def revoked(round: Long): IO[Unit]               = IO.unit
-        def assigned(round: Long): IO[Unit]              = IO.unit
-        def leave: IO[Unit]                              = IO.unit
-        def abandon: IO[Unit]                            = IO.unit
-        def epoch: IO[Int]                               = IO.pure(1)
-        def reports: Signal[IO, Member]                  = reported
-        def offsetsFrom(read: IO[TaskOffsets]): IO[Unit] = IO.unit
+        def revoked(round: Long): IO[Unit]                                                                    = IO.unit
+        def assigned(round: Long): IO[Unit]                                                                   = IO.unit
+        def leave: IO[Unit]                                                                                   = IO.unit
+        def abandon: IO[Unit]                                                                                 = IO.unit
+        def epoch: IO[Int]                                                                                    = IO.pure(1)
+        def reports: Signal[IO, Member]                                                                       = reported
+        def offsetsFrom(read: IO[TaskOffsets]): IO[Unit]                                                      = IO.unit
         def commit(topics: List[OffsetCommitRequest.Topic], epoch: Int): IO[List[OffsetCommitRequest.Answer]] =
           IO.pure(topics.flatMap(topic => topic.partitions.map(partition => OffsetCommitRequest.Answer(topic.name, partition.index, 0))))
         def committed(topics: List[OffsetFetchRequest.Topic]): IO[OffsetFetchRequest.Answer] = IO.pure(OffsetFetchRequest.Answer(Nil, 0))
@@ -118,7 +121,7 @@ object EngineBenchmark:
       def read(starts: Vector[StartAt]): IO[Unit] = IO.unit
       def poll: IO[List[PolledRecord]]            = polls.take.timeoutTo(Engine.PollMillis.millis, IO.pure(Nil))
       def restore(changelogs: Map[TopicPartition, String], from: Map[TopicPartition, Long], stores: Map[String, TaskStore[IO]]): IO[Unit] = IO.unit
-      def follow(starts: Vector[StartAt]): IO[Unit]                                         = IO.unit
+      def follow(starts: Vector[StartAt]): IO[Unit]                                                                                       = IO.unit
       def followed: IO[List[PolledRecord]]                                                  = IO.sleep(Engine.PollMillis.millis).as(Nil)
       def ends(partitions: Vector[TopicPartition]): IO[Map[TopicPartition, Long]]           = IO.pure(Map.empty)
       def bounds(partitions: Vector[TopicPartition]): IO[Map[TopicPartition, (Long, Long)]] = IO.pure(Map.empty)
