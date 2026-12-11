@@ -278,7 +278,8 @@ object CI {
         scalas = Nil,
         javas = List(JavaSpec.temurin("17")),
         needs = List("npm-librdkafka"),
-        timeoutMinutes = Some(15)
+        // Each package waits until npm shows it, which can take minutes, before the next is published.
+        timeoutMinutes = Some(30)
       ),
       ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
         id = "npm-rocksdb",
@@ -335,7 +336,8 @@ object CI {
         scalas = Nil,
         javas = List(JavaSpec.temurin("17")),
         needs = List("npm-rocksdb"),
-        timeoutMinutes = Some(15)
+        // Each package waits until npm shows it, which can take minutes, before the next is published.
+        timeoutMinutes = Some(30)
       ),
       ThisBuild / githubWorkflowAddedJobs += WorkflowJob(
         id = "integration",
