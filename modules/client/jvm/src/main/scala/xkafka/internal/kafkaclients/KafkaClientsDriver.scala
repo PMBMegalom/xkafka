@@ -43,7 +43,7 @@ import org.apache.kafka.clients.admin.{
   ConsumerGroupDescription as JavaConsumerGroupDescription, CreatePartitionsOptions, CreateTopicsOptions, DeleteConsumerGroupOffsetsOptions,
   DeleteConsumerGroupsOptions, DeleteRecordsOptions, DeleteTopicsOptions, DescribeClusterOptions, DescribeConfigsOptions,
   DescribeConsumerGroupsOptions, DescribeTopicsOptions, ElectLeadersOptions, ListConsumerGroupOffsetsOptions, ListConsumerGroupOffsetsSpec,
-  ListGroupsOptions, ListTopicsOptions, NewPartitions as JavaNewPartitions, NewTopic as JavaNewTopic, RecordsToDelete,
+  ListGroupsOptions, ListOffsetsOptions, ListTopicsOptions, NewPartitions as JavaNewPartitions, NewTopic as JavaNewTopic, OffsetSpec, RecordsToDelete,
   TopicDescription as JavaTopicDescription
 }
 import org.apache.kafka.clients.consumer.{
@@ -328,9 +328,6 @@ private[xkafka] final class KafkaClientsDriver[F[_]](clients: JavaClients)(using
   /** The listener hears a revocation before every assignment, whichever protocol the group uses, so an assignment only ever adds partitions. */
   override def cooperative(consumer: Client): F[Boolean] = F.pure(true)
 
-  override def assignment(consumer: Client): F[Vector[(String, Int)]] =
-    onConsumer(consumer)(_.assignment.asScala.toVector.map(value => value.topic -> value.partition))
-
   override def commit(consumer: Client, offsets: Vector[(TopicPartition, OffsetAndMetadata)], timeoutMillis: Int): F[Unit] =
     onConsumer(consumer)(_.commitSync(committedOffsets(offsets), Duration.ofMillis(timeoutMillis.toLong)))
 
@@ -464,6 +461,17 @@ private[xkafka] final class KafkaClientsDriver[F[_]](clients: JavaClients)(using
                 .fromEither(Offset.from(deleted.lowWatermark).leftMap(error => invalidBackendValue("low watermark", error)))
                 .map(topicPartition -> Right(_))
             case (topicPartition, Left(failure)) => F.pure(topicPartition -> Left(failure))
+
+  override def latestOffsets(admin: Client, partitions: Vector[TopicPartition], timeoutMillis: Int): F[Vector[Either[KafkaException, Offset]]] =
+    administering(admin): value =>
+      val requested = partitions.map(topicPartition => javaTopicPartition(topicPartition) -> OffsetSpec.latest()).toMap
+      F.delay(value.listOffsets(requested.asJava, new ListOffsetsOptions().timeoutMs(timeoutMillis))).flatMap: listed =>
+        eachAnswered(partitions.map(topicPartition => topicPartition -> Some(listed.partitionResult(javaTopicPartition(topicPartition)))), _.show)
+          .flatMap:
+            _.traverse:
+              case (_, Right(latest)) => F.fromEither(Offset.from(latest.offset).leftMap(error => invalidBackendValue("latest offset", error)))
+                  .map(Right(_))
+              case (_, Left(failure)) => F.pure(Left(failure))
 
   /** The partitions of each topic, or the reason the cluster would not describe the topic. */
   private def partitionsHeld(admin: Admin, topics: Vector[Topic], timeoutMillis: Int): F[Map[Topic, Either[KafkaException, Set[Partition]]]] =

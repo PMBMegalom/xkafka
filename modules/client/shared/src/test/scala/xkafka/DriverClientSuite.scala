@@ -437,13 +437,13 @@ final class DriverClientSuite extends CatsEffectSuite:
           _       <- looking.cancel
         yield assertEquals(reports.map(report => (report.assigned.size, report.leases.values.toList)), Vector((0, Nil), (1, List(1L)), (0, List(1L))))
 
-  test("a partition is reported revoked until the rebalance that assigns it again is applied, though the backend already reports it assigned"):
-    FakeDriver(reportsRaised = true).flatMap: fake =>
+  test("a partition is reported revoked until the rebalance that assigns it again is applied"):
+    FakeDriver().flatMap: fake =>
       new DriverClient[IO](fake).consumer(consumerSettings, topics).use: consumer =>
         for
           _        <- fake.assign *> consumer.assignmentChanges.find(_.nonEmpty).compile.drain
           released <- Deferred[IO, Unit]
-          // As the Java consumer does under the eager protocol: the next assignment is raised with the revocation, and reported at once.
+          // As the Java consumer does under the eager protocol: the next assignment is raised with the revocation.
           _       <- fake.holdNextAssignment(released) *> fake.revoke *> fake.assign
           between <- consumer.assignmentChanges.find(_.isEmpty).compile.last.timeout(5.seconds).attempt
           during  <- consumer.assignment
@@ -455,6 +455,11 @@ final class DriverClientSuite extends CatsEffectSuite:
           assertEquals(during, Set.empty[TopicPartition])
           assertEquals(after, Set(eventsZero))
           assertEquals(now, Set(eventsZero))
+
+  test("a record polled as soon as its partition's assignment is applied is handed out only once the assignment reports the partition"):
+    FakeDriver(assignedRecord = Some(0L)).flatMap: fake =>
+      new DriverClient[IO](fake).consumer(consumerSettings, topics).use: consumer =>
+        (fake.assign *> consumer.records.take(1).compile.lastOrError *> consumer.assignment).map(assertEquals(_, Set(eventsZero)))
 
   test("a record from a poll a revocation interrupted is not handed out, and the next, read under the new assignment, is and can be recorded"):
     FakeDriver().flatMap: fake =>
@@ -721,6 +726,69 @@ final class DriverClientSuite extends CatsEffectSuite:
         (producer.transactionally(_ => IO.unit).attempt, producer.transactionally(_ => IO.unit).attempt).tupled
       .flatMap((first, second) => fake.calls.map(calls => (first, second, calls.filter(_.endsWith("Transaction")))))
 
+  // The fake gives every topic two partitions. It serves partition 1 of "slow" from its third lookup and never serves partition 1 of "never", knows
+  // "late" from its third description, describes "growing" with one partition until its third description, and refuses to describe "forbidden".
+  test("creating topics completes once every partition is served, asking again only about the partitions not yet served"):
+    FakeDriver().flatMap: fake =>
+      new DriverClient[IO](fake).admin(client).use(_.createTopics(NonEmptySet.of(newTopic("slow"), newTopic("events")))) *> fake.calls
+    .map: calls =>
+      assertEquals(
+        calls,
+        Vector(
+          "createTopics events,slow",
+          "describeTopics events,slow",
+          "latestOffsets events-0,events-1,slow-0,slow-1",
+          "latestOffsets slow-1",
+          "latestOffsets slow-1"
+        )
+      )
+
+  test("growing a topic completes once every partition is served, as creating one does"):
+    FakeDriver().flatMap: fake =>
+      new DriverClient[IO](fake).admin(client).use(_.createPartitions(named("slow"), 2)) *> fake.calls
+    .map: calls =>
+      assertEquals(
+        calls,
+        Vector("createPartitions slow 2", "describeTopics slow", "latestOffsets slow-0,slow-1", "latestOffsets slow-1", "latestOffsets slow-1")
+      )
+
+  test("growing a topic describes it again until it has the partitions asked for, as it can be described without the new ones for a moment"):
+    FakeDriver().flatMap: fake =>
+      new DriverClient[IO](fake).admin(client).use(_.createPartitions(named("growing"), 2)) *> fake.calls
+    .map: calls =>
+      assertEquals(
+        calls,
+        Vector(
+          "createPartitions growing 2",
+          "describeTopics growing",
+          "describeTopics growing",
+          "describeTopics growing",
+          "latestOffsets growing-0,growing-1"
+        )
+      )
+
+  test("awaiting a topic the cluster does not know yet describes it again until it does, as a new topic can be unknown for a moment"):
+    FakeDriver().flatMap: fake =>
+      new DriverClient[IO](fake).admin(client).use(_.awaitTopics(NonEmptySet.one(named("late")))) *> fake.calls
+    .map: calls =>
+      assertEquals(calls, Vector("describeTopics late", "describeTopics late", "describeTopics late", "latestOffsets late-0,late-1"))
+
+  test("partitions not served within the request timeout fail creating as the topics not served, with the leader's refusal as the cause"):
+    val waited =
+      FakeDriver().flatMap: fake =>
+        new DriverClient[IO](fake).admin(client).use: admin =>
+          (IO.monotonic, admin.createTopics(NonEmptySet.one(newTopic("never"))).attempt, IO.monotonic).tupled
+    TestControl.executeEmbed(waited.timeout(10.minutes)).map: (started, outcome, ended) =>
+      assertEquals(notServed(outcome), Some(Set(named("never")) -> Some(ErrorCode.NotLeaderOrFollower)))
+      assert(ended - started > 29.seconds && ended - started <= 30.seconds, s"gave up after ${(ended - started).toMillis} ms")
+
+  test("a refusal waiting cannot outlast, such as no permission to describe the topic, fails creating at once as the topics not served"):
+    FakeDriver().flatMap: fake =>
+      new DriverClient[IO](fake).admin(client).use(_.createTopics(NonEmptySet.one(newTopic("forbidden"))).attempt).product(fake.calls)
+    .map: (outcome, calls) =>
+      assertEquals(notServed(outcome), Some(Set(named("forbidden")) -> Some(ErrorCode.TopicAuthorizationFailed)))
+      assertEquals(calls, Vector("createTopics forbidden", "describeTopics forbidden"))
+
   test("a transaction cancelled while it begins is aborted once it has begun"):
     (Deferred[IO, Unit], Deferred[IO, Unit]).tupled.flatMap: (began, release) =>
       FakeDriver(beginGate = Some((began, release))).flatMap: fake =>
@@ -817,6 +885,17 @@ final class DriverClientSuite extends CatsEffectSuite:
 
   private def eventsAt(partition: Int): TopicPartition = TopicPartition(events, Partition.from(partition).toOption.get)
 
+  private def named(name: String): Topic = Topic.from(name).toOption.get
+
+  private def newTopic(name: String): NewTopic = NewTopic.from(named(name), 2, 1).toOption.get
+
+  /** The topics a wait failed for, with the code of the failure that ended it, where it failed as the topics not served. */
+  private def notServed(outcome: Either[Throwable, Unit]): Option[(Set[Topic], Option[ErrorCode])] =
+    outcome.left.toOption.collect:
+      case failure: KafkaException.TopicsNotServed => failure.topics -> Option(failure.getCause).collect {
+          case cause: KafkaException.BackendFailure => cause.code
+        }.flatten
+
   private def startAt(offset: Long, epoch: Option[Int] = None): StartingOffset =
     StartingOffset(Offset.from(offset).toOption.get, epoch.map(LeaderEpoch.from(_).toOption.get))
 
@@ -871,9 +950,8 @@ final class DriverClientSuite extends CatsEffectSuite:
       beginGate: Option[(Deferred[IO, Unit], Deferred[IO, Unit])],
       abortFailures: Ref[IO, List[Throwable]],
       offsetCommitFailure: Option[Throwable],
-      reportsRaised: Boolean,
-      raised: Ref[IO, Boolean],
-      assignGate: Ref[IO, Option[Deferred[IO, Unit]]]
+      assignGate: Ref[IO, Option[Deferred[IO, Unit]]],
+      assignedRecord: Option[Long]
   ) extends KafkaDriver[IO]:
     type Client        = String
     type Batch         = Int
@@ -890,14 +968,14 @@ final class DriverClientSuite extends CatsEffectSuite:
     def until(condition: Vector[String] => Boolean): IO[Unit] =
       calls.map(condition).flatMap(done => if done then IO.unit else IO.sleep(5.millis) *> until(condition))
 
-    def assign: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(1, 1, List(partition))) *> raised.set(true)
+    def assign: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(1, 1, List(partition)))
 
-    def revoke: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(0, 0, List(partition))) *> raised.set(false)
+    def revoke: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(0, 0, List(partition)))
 
-    def lose: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(2, 2, List(partition))) *> raised.set(false)
+    def lose: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(2, 2, List(partition)))
 
     /** Raises a rebalance of another kind, which librdkafka raises to clear the assignment and resynchronise. */
-    def resynchronise: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(3, 3, Nil)) *> raised.set(false)
+    def resynchronise: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(3, 3, Nil))
 
     /** Holds the next assignment the client takes before it leases the partitions, until `released` completes. */
     def holdNextAssignment(released: Deferred[IO, Unit]): IO[Unit] = assignGate.set(Some(released))
@@ -1060,20 +1138,16 @@ final class DriverClientSuite extends CatsEffectSuite:
 
     override def applyRebalance(consumer: Client, event: Event, starts: Vector[StartAt]): IO[Unit] =
       if event == 9 then IO.raiseError(new RuntimeException("cannot apply"))
-      else starts.traverse_(started) *> record(if event == 1 then "assign" else if event == 3 then "resynchronise" else "unassign")
+      else
+        starts.traverse_(started) *> record(if event == 1 then "assign" else if event == 3 then "resynchronise" else "unassign") *>
+          // As the Java consumer returns the records its listener held back once the listener returns, before applying is done.
+          (if event == 1 then assignedRecord.traverse_(offset => deliver(offset) *> IO.sleep(100.millis)) else IO.unit)
 
     private def started(start: StartAt): IO[Unit] =
       record(s"start ${start.partition.topic.value}-${start.partition.partition.value} at ${start.offset} in epoch ${start.leaderEpoch}")
 
     // The client asks this as it leases an assignment, so a held assignment waits here.
     override def cooperative(consumer: Client): IO[Boolean] = assignGate.getAndSet(None).flatMap(_.traverse_(_.get)).as(false)
-
-    /** The applied assignment, as librdkafka reports it, or with `reportsRaised` the one the last rebalance raised, as the Java consumer reports it
-      * while its listener waits for the client.
-      */
-    override def assignment(consumer: Client): IO[Vector[(String, Int)]] =
-      val held = if reportsRaised then raised.get else calls.map(log => log.lastIndexOf("assign") > log.lastIndexOf("unassign"))
-      held.map(assigned => if assigned then Vector("events" -> 0) else Vector.empty)
 
     override def commit(consumer: Client, offsets: Vector[(TopicPartition, OffsetAndMetadata)], timeoutMillis: Int): IO[Unit] =
       record("commit") *> held(holdCommits) *> offsetCommitFailure.traverse_(IO.raiseError)
@@ -1103,11 +1177,13 @@ final class DriverClientSuite extends CatsEffectSuite:
         topic.fold(Vector("events" -> Vector(0), "bare" -> Vector.empty)): name =>
           Vector(name -> (if name == "events" || (name == "creating" && lookups >= 3) then Vector(0) else Vector.empty))
 
-    override def createTopics(admin: Client, topics: Vector[NewTopic], timeoutMillis: Int): IO[Unit] = unused("createTopics")
+    override def createTopics(admin: Client, topics: Vector[NewTopic], timeoutMillis: Int): IO[Unit] =
+      log.update(_ :+ s"createTopics ${topics.map(_.topic.value).mkString(",")}")
 
     override def deleteTopics(admin: Client, topics: Vector[Topic], timeoutMillis: Int): IO[Unit] = unused("deleteTopics")
 
-    override def createPartitions(admin: Client, topic: Topic, count: Int, timeoutMillis: Int): IO[Unit] = unused("createPartitions")
+    override def createPartitions(admin: Client, topic: Topic, count: Int, timeoutMillis: Int): IO[Unit] =
+      log.update(_ :+ s"createPartitions ${topic.value} $count")
 
     override def deleteRecords(
         admin: Client,
@@ -1115,10 +1191,31 @@ final class DriverClientSuite extends CatsEffectSuite:
         timeoutMillis: Int
     ): IO[Vector[Either[KafkaException, Offset]]] = unused("deleteRecords")
 
+    override def latestOffsets(admin: Client, partitions: Vector[TopicPartition], timeoutMillis: Int): IO[Vector[Either[KafkaException, Offset]]] =
+      log.update(_ :+ s"latestOffsets ${partitions.map(_.show).mkString(",")}") *> calls.map(_.count(_.startsWith("latestOffsets"))).map: lookups =>
+        partitions.map: topicPartition =>
+          val leaderless =
+            topicPartition.partition.value == 1 && (topicPartition.topic.value == "never" || (topicPartition.topic.value == "slow" && lookups < 3))
+          if leaderless then Left(new KafkaException.BackendFailure("not the leader", Some(ErrorCode.NotLeaderOrFollower), Some(true)))
+          else Right(Offset.from(0L).toOption.get)
+
     override def describeCluster(admin: Client, timeoutMillis: Int): IO[ClusterDescription] = unused("describeCluster")
 
     override def describeTopics(admin: Client, topics: Vector[Topic], timeoutMillis: Int): IO[Vector[Either[KafkaException, TopicDescription]]] =
-      unused("describeTopics")
+      log.update(_ :+ s"describeTopics ${topics.map(_.value).mkString(",")}") *> count(s"describeTopics ${topics.map(_.value).mkString(",")}").map:
+        described =>
+          topics.map: topic =>
+            if topic.value == "forbidden" then
+              Left(new KafkaException.BackendFailure("not authorized", Some(ErrorCode.TopicAuthorizationFailed), Some(false)))
+            else if topic.value == "late" && described < 3 then
+              Left(new KafkaException.BackendFailure("unknown", Some(ErrorCode.UnknownTopicOrPartition), Some(false)))
+            else if topic.value == "growing" && described < 3 then
+              Right(TopicDescription(TopicId("AAAAAAAAAAAAAAAAAAAAAQ"), internal = false, NonEmptyMap.of(served(0))))
+            else Right(TopicDescription(TopicId("AAAAAAAAAAAAAAAAAAAAAQ"), internal = false, NonEmptyMap.of(served(0), served(1))))
+
+    private def served(partition: Int): (Partition, PartitionDescription) =
+      val broker = BrokerId.from(1).toOption.get
+      Partition.from(partition).toOption.get -> PartitionDescription(Some(broker), NonEmptyList.one(broker), List(broker))
 
     override def describeTopicConfigs(
         admin: Client,
@@ -1182,7 +1279,7 @@ final class DriverClientSuite extends CatsEffectSuite:
         beginGate: Option[(Deferred[IO, Unit], Deferred[IO, Unit])] = None,
         abortFailures: List[Throwable] = Nil,
         offsetCommitFailure: Option[Throwable] = None,
-        reportsRaised: Boolean = false
+        assignedRecord: Option[Long] = None
     ): IO[FakeDriver] =
       (
         Ref.of[IO, Map[Int, Vector[EncodedRecord]]](Map.empty),
@@ -1196,9 +1293,8 @@ final class DriverClientSuite extends CatsEffectSuite:
         Ref.of[IO, Int](0),
         Ref.of[IO, List[Throwable]](commitFailures),
         Ref.of[IO, List[Throwable]](abortFailures),
-        Ref.of[IO, Boolean](false),
         Ref.of[IO, Option[Deferred[IO, Unit]]](None)
-      ).mapN((batches, flushed, log, queued, rebalances, inPoll, holds, pauseTake, servings, failures, aborts, raised, assignGate) =>
+      ).mapN((batches, flushed, log, queued, rebalances, inPoll, holds, pauseTake, servings, failures, aborts, assignGate) =>
         new FakeDriver(
           batches,
           flushed,
@@ -1216,8 +1312,7 @@ final class DriverClientSuite extends CatsEffectSuite:
           beginGate,
           aborts,
           offsetCommitFailure,
-          reportsRaised,
-          raised,
-          assignGate
+          assignGate,
+          assignedRecord
         )
       )

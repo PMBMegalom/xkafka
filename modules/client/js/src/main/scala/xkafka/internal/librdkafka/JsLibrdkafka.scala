@@ -344,16 +344,6 @@ private[xkafka] final class JsLibrdkafka[F[_]](using F: Async[F]) extends KafkaD
 
   override def cooperative(consumer: Client): F[Boolean] = direct(_.cooperative(consumer).asInstanceOf[Int] != 0)
 
-  override def assignment(consumer: Client): F[Vector[(String, Int)]] =
-    direct: shim =>
-      val error      = ErrorSlot()
-      val assignment = shim.assignment(consumer, error.message, ErrorBufferSize, error.code)
-      if assignment == null then throw error.failure
-
-      try Vector.tabulate(shim.assignmentCount(assignment).asInstanceOf[Double].toInt): index =>
-          shim.assignmentTopicAt(assignment, index).asInstanceOf[String] -> shim.assignmentPartitionAt(assignment, index).asInstanceOf[Int]
-      finally shim.assignmentDestroy(assignment): Unit
-
   override def commit(consumer: Client, offsets: Vector[(TopicPartition, OffsetAndMetadata)], timeoutMillis: Int): F[Unit] =
     F.defer:
       val (topics, partitions)              = partitionArrays(offsets.map(_._1))
@@ -541,10 +531,36 @@ private[xkafka] final class JsLibrdkafka[F[_]](using F: Async[F]) extends KafkaD
         result.value
       ) *> F.delay:
         val answer =
-          if result.int != 0 then DeletedRecords.Refused(error.failure, error.codeValue)
-          else
-            DeletedRecords.Answered(Vector.tabulate(cuts.size)(index => (codes.readInt32LE(4 * index), readLongs(lowWatermarks, cuts.size)(index))))
+          if result.int != 0 then OffsetAnswers.Refused(error.failure, error.codeValue)
+          else OffsetAnswers.Answered(Vector.tabulate(cuts.size)(index => (codes.readInt32LE(4 * index), readLongs(lowWatermarks, cuts.size)(index))))
         LibrdkafkaAnswers.deleted(cuts, answer, errorString)
+
+  override def latestOffsets(admin: Client, partitions: Vector[TopicPartition], timeoutMillis: Int): F[Vector[Either[KafkaException, Offset]]] =
+    F.defer:
+      val (topics, numbers) = partitionArrays(partitions)
+      val codes             = Buffers.alloc(4 * partitions.size.max(1))
+      val offsets           = Buffers.alloc(8 * partitions.size.max(1))
+      val error             = ErrorSlot()
+      val result            = Result()
+      background(_.listOffsets)(
+        admin,
+        topics,
+        numbers,
+        partitions.size,
+        timeoutMillis,
+        codes,
+        offsets,
+        error.message,
+        ErrorBufferSize,
+        error.code,
+        result.value
+      ) *> F.delay:
+        val answer =
+          if result.int != 0 then OffsetAnswers.Refused(error.failure, error.codeValue)
+          else
+            val latest = readLongs(offsets, partitions.size)
+            OffsetAnswers.Answered(Vector.tabulate(partitions.size)(index => (codes.readInt32LE(4 * index), latest(index))))
+        LibrdkafkaAnswers.latest(partitions, answer, errorString)
 
   override def describeTopicConfigs(admin: Client, topics: Vector[Topic], timeoutMillis: Int): F[Vector[Either[KafkaException, TopicConfiguration]]] =
     F.defer:

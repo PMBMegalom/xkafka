@@ -67,6 +67,11 @@ final class ErrorSuite extends FunSuite:
     assertEquals(ErrorCode.fromProtocol(68), ErrorCode.NonEmptyGroup)
     assertEquals(ErrorCode.fromProtocol(86), ErrorCode.GroupSubscribedToTopic)
     assert(!ErrorCode.NonEmptyGroup.retriable && !ErrorCode.GroupSubscribedToTopic.retriable)
+    // Leader epochs the client and broker do not agree on yet, which Kafka retries, as librdkafka's ListOffsets meets just after a topic is created.
+    assertEquals(ErrorCode.fromProtocol(75), ErrorCode.UnknownLeaderEpoch)
+    assertEquals(ErrorCode.fromLibrdkafka(75), ErrorCode.UnknownLeaderEpoch)
+    assertEquals(ErrorCode.fromProtocol(74), ErrorCode.FencedLeaderEpoch)
+    assert(ErrorCode.UnknownLeaderEpoch.retriable && ErrorCode.FencedLeaderEpoch.retriable)
 
   test("librdkafka client-side codes map onto the portable ones"):
     assertEquals(ErrorCode.fromLibrdkafka(-195), ErrorCode.NetworkException)
@@ -138,3 +143,25 @@ final class ErrorSuite extends FunSuite:
 
     assertEquals(error.detail, "negative offset")
     assertEquals(error.getMessage, "Kafka backend returned an invalid response: negative offset")
+
+  test("topics not served say why in their message, as well as in their cause"):
+    val refused = new KafkaException.BackendFailure("Broker: Leader epoch is newer than broker epoch", Some(ErrorCode.UnknownLeaderEpoch))
+    val error   = new KafkaException.TopicsNotServed(Set(Topic.from("events").toOption.get), refused)
+
+    assertEquals(
+      error.getMessage,
+      "1 topics are not yet served by the leaders of their partitions: Kafka backend failure [UnknownLeaderEpoch]: Broker: Leader epoch is newer than broker epoch"
+    )
+    assertEquals(error.getCause, refused)
+
+  test("a commit that failed every attempt says why in its message, as well as in its cause"):
+    val refused = new KafkaException.BackendFailure("Broker: Request timed out", Some(ErrorCode.RequestTimedOut))
+    val error   =
+      new KafkaException.CommitFailed(
+        3,
+        Map(TopicPartition(Topic.from("events").toOption.get, Partition.from(0).toOption.get) -> Offset.from(5L).toOption.get),
+        refused
+      )
+
+    assertEquals(error.getMessage, "committing 1 offsets failed after 3 attempts: Kafka backend failure [RequestTimedOut]: Broker: Request timed out")
+    assertEquals(error.getCause, refused)

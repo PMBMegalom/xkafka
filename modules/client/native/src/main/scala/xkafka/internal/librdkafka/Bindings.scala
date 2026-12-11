@@ -201,10 +201,6 @@ private[xkafka] object Bindings:
       hasValue: Ptr[CInt]
   ): CInt = extern
 
-  def xkafka_consumer_assignment(consumer: CVoidPtr, error: CString, errorSize: CSize, errorCode: Ptr[CInt]): CVoidPtr = extern
-
-  def xkafka_assignment_destroy(assignment: CVoidPtr): Unit = extern
-
   def xkafka_assignment_count(assignment: CVoidPtr): CSize = extern
 
   def xkafka_assignment_topic_at(assignment: CVoidPtr, index: CSize): CString = extern
@@ -351,6 +347,20 @@ private[xkafka] object Bindings:
       timeoutMs: CInt,
       codes: Ptr[CInt],
       lowWatermarks: Ptr[CLongLong],
+      error: CString,
+      errorSize: CSize,
+      errorCode: Ptr[CInt]
+  ): CInt = extern
+
+  @blocking
+  def xkafka_admin_list_offsets(
+      client: CVoidPtr,
+      topics: Ptr[CString],
+      partitions: Ptr[CInt],
+      count: CSize,
+      timeoutMs: CInt,
+      codes: Ptr[CInt],
+      offsets: Ptr[CLongLong],
       error: CString,
       errorSize: CSize,
       errorCode: Ptr[CInt]

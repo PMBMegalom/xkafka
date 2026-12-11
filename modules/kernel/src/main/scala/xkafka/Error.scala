@@ -131,6 +131,14 @@ enum ErrorCode derives CanEqual:
     */
   case InvalidConfiguration
 
+  /** The broker does not know the partition's leader epoch the client asked with yet, as for a moment after a new leader is elected or a topic is
+    * created.
+    */
+  case UnknownLeaderEpoch
+
+  /** The client asked with a leader epoch older than the broker's, so what it knows of the partition's leader is out of date. */
+  case FencedLeaderEpoch
+
   /** A code none of the other cases names, as the platform's client reported it. */
   case Other(value: Int)
 
@@ -142,7 +150,7 @@ object ErrorCode:
     def retriable: Boolean =
       code match
         case NetworkException | RequestTimedOut | LeaderNotAvailable | NotLeaderOrFollower | BrokerNotAvailable | CoordinatorNotAvailable |
-            NotCoordinator | CoordinatorLoadInProgress | RebalanceInProgress => true
+            NotCoordinator | CoordinatorLoadInProgress | RebalanceInProgress | UnknownLeaderEpoch | FencedLeaderEpoch => true
         case _ => false
 
   private val protocol: Map[Int, ErrorCode] =
@@ -170,6 +178,8 @@ object ErrorCode:
       35  -> UnsupportedVersion,         // UNSUPPORTED_VERSION
       40  -> InvalidConfiguration,       // INVALID_CONFIG
       68  -> NonEmptyGroup,              // NON_EMPTY_GROUP
+      74  -> FencedLeaderEpoch,          // FENCED_LEADER_EPOCH
+      75  -> UnknownLeaderEpoch,         // UNKNOWN_LEADER_EPOCH
       69  -> GroupIdNotFound,            // GROUP_ID_NOT_FOUND
       86  -> GroupSubscribedToTopic,     // GROUP_SUBSCRIBED_TO_TOPIC
       47  -> InvalidProducerEpoch,       // INVALID_PRODUCER_EPOCH
@@ -223,7 +233,7 @@ object KafkaException:
 
   /** Offsets that could not be committed, after every attempt the recovery policy allowed. */
   final class CommitFailed(val attempts: Int, val offsets: Map[TopicPartition, Offset], cause: Throwable)
-      extends KafkaException(s"committing ${offsets.size} offsets failed after $attempts attempts", cause)
+      extends KafkaException(s"committing ${offsets.size} offsets failed after $attempts attempts: ${cause.getMessage}", cause)
 
   /** Partitions revoked while records a consumer handed out from them were still uncommitted, after the rebalance-safe commit limit passed. */
   final class UncommittedRevocation(val topicPartitions: Set[TopicPartition])
@@ -232,6 +242,14 @@ object KafkaException:
   /** Starting offsets that were not supplied within their limit, for the partitions they were asked for. */
   final class StartingOffsetsTimedOut(val topicPartitions: Set[TopicPartition], val limit: FiniteDuration)
       extends KafkaException(s"the starting offsets of ${topicPartitions.size} partitions were not supplied within $limit")
+
+  /** Topics whose partitions were not all served by their leaders within the request timeout, with the failure that ended the wait.
+    *
+    * Creating topics or partitions fails with this only once they are created, so awaiting the topics again is the way to retry, not creating them
+    * again.
+    */
+  final class TopicsNotServed(val topics: Set[Topic], cause: Throwable)
+      extends KafkaException(s"${topics.size} topics are not yet served by the leaders of their partitions: ${cause.getMessage}", cause)
 
   /** An operation the portable API cannot carry out with what it was given. */
   final class Unsupported(val detail: String) extends KafkaException(detail)

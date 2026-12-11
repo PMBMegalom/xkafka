@@ -74,6 +74,8 @@ int xkafka_admin_create_partitions(rd_kafka_t *client, const char *topic, int32_
 int xkafka_admin_delete_records(rd_kafka_t *client, const char *const *topics, const int32_t *partitions, const int64_t *offsets,
                                 size_t count, int timeout_ms, int32_t *codes, int64_t *low_watermarks, char *error,
                                 size_t error_size, int32_t *error_code);
+int xkafka_admin_list_offsets(rd_kafka_t *client, const char *const *topics, const int32_t *partitions, size_t count, int timeout_ms,
+                              int32_t *codes, int64_t *offsets, char *error, size_t error_size, int32_t *error_code);
 void *xkafka_admin_describe_topic_configs(rd_kafka_t *client, const char *const *names, size_t count, int timeout_ms, char *error,
                                           size_t error_size, int32_t *error_code);
 void *xkafka_admin_describe_cluster(rd_kafka_t *client, int timeout_ms, char *error, size_t error_size, int32_t *error_code);
@@ -379,7 +381,7 @@ typedef struct {
         void **pointer_result;
 } xkafka_partitions_job_t;
 
-enum { XKAFKA_SEND_OFFSETS, XKAFKA_COMMIT, XKAFKA_COMMITTED, XKAFKA_OFFSETS_FOR_TIMES, XKAFKA_DELETE_RECORDS };
+enum { XKAFKA_SEND_OFFSETS, XKAFKA_COMMIT, XKAFKA_COMMITTED, XKAFKA_OFFSETS_FOR_TIMES, XKAFKA_DELETE_RECORDS, XKAFKA_LIST_OFFSETS };
 
 static void xkafka_partitions_job_run(xkafka_job_t *job) {
         xkafka_partitions_job_t *call = (xkafka_partitions_job_t *)job;
@@ -407,6 +409,10 @@ static void xkafka_partitions_job_run(xkafka_job_t *job) {
                 *call->result = xkafka_consumer_offsets_for_times(call->client, topics, call->partitions, call->values_in, call->count,
                                                                   call->values_out, call->timeout_ms, s->error, s->error_size,
                                                                   s->error_code);
+                break;
+        case XKAFKA_LIST_OFFSETS:
+                *call->result = xkafka_admin_list_offsets(call->client, topics, call->partitions, call->count, call->timeout_ms, call->codes,
+                                                          call->values_out, s->error, s->error_size, s->error_code);
                 break;
         default:
                 *call->result = xkafka_admin_delete_records(call->client, topics, call->partitions, call->values_in, call->count,
@@ -520,6 +526,19 @@ int xkafka_async_admin_delete_records(rd_kafka_t *client, const char *const *top
         call->values_in = offsets;
         call->codes = codes;
         call->values_out = low_watermarks;
+        return xkafka_job_start(&call->job, done, token);
+}
+
+int xkafka_async_admin_list_offsets(rd_kafka_t *client, const char *const *topics, const int32_t *partitions, size_t count, int timeout_ms,
+                                    int32_t *codes, int64_t *offsets, char *error, size_t error_size, int32_t *error_code, int32_t *result,
+                                    xkafka_done_t done, int64_t token) {
+        xkafka_partitions_job_t *call = xkafka_partitions_job(client, topics, partitions, count, timeout_ms, XKAFKA_LIST_OFFSETS, error,
+                                                              error_size, error_code, result);
+
+        if (call == NULL)
+                return -1;
+        call->codes = codes;
+        call->values_out = offsets;
         return xkafka_job_start(&call->job, done, token);
 }
 

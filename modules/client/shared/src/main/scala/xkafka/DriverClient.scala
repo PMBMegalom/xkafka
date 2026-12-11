@@ -53,6 +53,9 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
   // Admin calls are metadata round trips against the controller, so they are bounded on their own.
   private val AdminTimeoutMillis = 30000
 
+  // How long awaiting topics pauses before asking again about the partitions not yet served, the Java client's `retry.backoff.ms`.
+  private val AwaitTopicsBackoff = 100.millis
+
   /** The Java consumer's `retry.backoff.ms` and `retry.backoff.max.ms`. */
   private val CoordinatorBackoff    = 100.millis
   private val CoordinatorMaxBackoff = 1.second
@@ -345,14 +348,70 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
 
   private final class DriverAdminClient(client: NativeClient) extends KafkaAdminClient[F]:
     override def createTopics(topics: NonEmptySet[NewTopic]): F[Unit] =
-      client(driver.createTopics(client.handle, topics.toSortedSet.toVector, requestTimeoutMillis))
+      client(driver.createTopics(client.handle, topics.toSortedSet.toVector, requestTimeoutMillis)) *>
+        awaitServed(topics.toNonEmptyList.map(created => created.topic -> created.partitions).toNem)
 
     override def deleteTopics(topics: NonEmptySet[Topic]): F[Unit] =
       client(driver.deleteTopics(client.handle, topics.toSortedSet.toVector, requestTimeoutMillis))
 
     override def createPartitions(topic: Topic, count: Int): F[Unit] =
-      F.fromEither(KafkaAdminClient.validatePartitionCount(count))
-        .flatMap(valid => client(driver.createPartitions(client.handle, topic, valid, requestTimeoutMillis)))
+      F.fromEither(KafkaAdminClient.validatePartitionCount(count)).flatMap(valid =>
+        client(driver.createPartitions(client.handle, topic, valid, requestTimeoutMillis)) *> awaitServed(NonEmptyMap.one(topic, valid))
+      )
+
+    override def awaitTopics(topics: NonEmptySet[Topic]): F[Unit] = awaitServed(topics.toNonEmptyList.map(_ -> 1).toNem)
+
+    /** Describes the topics to learn their partitions, then asks each partition's leader for its latest offset, and asks again after a pause about
+      * the topics and partitions whose answer was a failure waiting can outlast, until every partition is served or the request timeout passes.
+      *
+      * Each topic is described until it has at least the partitions given for it, since a topic just created or grown can be described for a moment
+      * without them.
+      */
+    private def awaitServed(partitions: NonEmptyMap[Topic, Int]): F[Unit] =
+      val topics                                 = partitions.keys
+      def notServed(cause: Throwable): Throwable = new KafkaException.TopicsNotServed(topics.toSortedSet, cause)
+      // Each key's answer, where the call as a whole failed with what waiting can outlast as well as where it answered.
+      def answered[K, A](
+          keys: Vector[K]
+      )(call: Int => F[Vector[Either[KafkaException, A]]], timeoutMillis: Int): F[Vector[(K, Either[Throwable, A])]] =
+        if keys.isEmpty then F.pure(Vector.empty)
+        else
+          client(call(timeoutMillis)).attempt.flatMap:
+            case Left(failure) if awaitable(failure) => F.pure(keys.map(_ -> Left(failure)))
+            case Left(failure)                       => F.raiseError(notServed(failure))
+            case Right(answers)                      =>
+              if answers.size != keys.size then
+                F.raiseError(notServed(new KafkaException.InvalidBackendResponse(s"expected ${keys.size} answers, got ${answers.size}")))
+              else
+                answers.collectFirst { case Left(failure) if !awaitable(failure) => failure }
+                  .fold(F.pure(keys.zip(answers)))(failure => F.raiseError(notServed(failure)))
+      // A description with fewer partitions than the topic is to have is one the cluster has not caught up with yet.
+      def complete(topic: Topic, description: TopicDescription): Either[Throwable, TopicDescription] =
+        val expected = partitions(topic).getOrElse(1)
+        if description.partitions.length >= expected then Right(description)
+        else
+          Left(
+            new KafkaException.BackendFailure(s"${topic.value} is described with ${description.partitions.length} of its $expected partitions so far")
+          )
+      def await(deadline: FiniteDuration, undescribed: Vector[Topic], unserved: Vector[TopicPartition]): F[Unit] =
+        F.monotonic.flatMap: now =>
+          val timeoutMillis = (deadline - now).toMillis.toInt.max(1)
+          for
+            answers <- answered(undescribed)(driver.describeTopics(client.handle, undescribed, _), timeoutMillis)
+            described = answers.map((topic, answer) => topic -> answer.flatMap(complete(topic, _)))
+            asked     =
+              unserved ++ described.flatMap:
+                case (topic, Right(description)) => description.partitions.keys.toSortedSet.toVector.map(TopicPartition(topic, _))
+                case _                           => Vector.empty
+            offsets <- answered(asked)(driver.latestOffsets(client.handle, asked, _), timeoutMillis)
+            waiting    = described.collect { case (topic, Left(failure)) => topic -> failure }
+            leaderless = offsets.collect { case (topicPartition, Left(failure)) => topicPartition -> failure }
+            _ <- (waiting.map(_._2) ++ leaderless.map(_._2)).headOption.traverse_ : failure =>
+              F.monotonic.flatMap: after =>
+                if after + AwaitTopicsBackoff >= deadline then F.raiseError(notServed(failure))
+                else F.sleep(AwaitTopicsBackoff) *> await(deadline, waiting.map(_._1), leaderless.map(_._1))
+          yield ()
+      F.monotonic.flatMap(started => await(started + requestTimeoutMillis.millis, topics.toSortedSet.toVector, Vector.empty))
 
     override def describeCluster: F[ClusterDescription] = client(driver.describeCluster(client.handle, requestTimeoutMillis))
 
@@ -419,6 +478,14 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
     override def deleteConsumerGroups(groups: NonEmptySet[ConsumerGroup]): F[NonEmptyMap[ConsumerGroup, Either[KafkaException, Unit]]] =
       val requested = groups.toNonEmptyList
       client(driver.deleteGroups(client.handle, requested.toList.toVector, requestTimeoutMillis)).flatMap(answeredEach(requested, _))
+
+    /** Whether waiting can outlast a failure: one the cluster reports while it is moving, or a topic it does not know yet, as a new topic can be for
+      * a moment on a broker the controller has not yet told about it.
+      */
+    private def awaitable(failure: Throwable): Boolean =
+      failure match
+        case failure: KafkaException.BackendFailure => failure.code.exists(code => code.retriable || code == ErrorCode.UnknownTopicOrPartition)
+        case _                                      => false
 
     /** Pairs each requested key with the backend's answer for it, which comes in request order. */
     private def answeredEach[K: Order, A](requested: NonEmptyList[K], answers: Vector[A]): F[NonEmptyMap[K, A]] =
@@ -837,7 +904,9 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
             case _ => assignments.get.map(_.assigned.toList.map(leaseKey)).flatMap(all => hold.lose(all) *> leases.revoke(all)) *>
                 leases.assign(Nil, replacing = true).as(_ => Set.empty)
         val applying = starts.get.flatMap(chosen => client(driver.applyRebalance(client.handle, taken.event, chosen)))
-        poll(leasing).guarantee(applying).flatMap(change => poll(reported(change)))
+        // Applied and reported holding the lock a poll holds, so no poll returns the records of an assignment before it is reported.
+        poll(leasing).attempt.onCancel(seeks.exclusive.lock.surround(applying)).flatMap: leased =>
+          seeks.exclusive.lock.surround(applying *> leased.liftTo[F].flatMap(reported))
 
     /** The assignment the applied rebalances made, with the numbers they gave its partitions. Both change only here, together with the leases, so a
       * partition is reported once this consumer can commit for it, and not before: the Java consumer already reports the partitions a rebalance

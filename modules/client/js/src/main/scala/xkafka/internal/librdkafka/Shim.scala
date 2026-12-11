@@ -148,8 +148,6 @@ private[librdkafka] final class Shim(library: KoffiLibrary):
       "int xkafka_message_header_at(void *message, size_t index, _Out_ const char **name, _Out_ void **value, _Out_ size_t *value_size, _Out_ int *has_value)"
     )
 
-  val assignment            = f(s"void *xkafka_consumer_assignment(void *consumer, $Error)")
-  val assignmentDestroy     = f("void xkafka_assignment_destroy(void *assignment)")
   val assignmentCount       = f("size_t xkafka_assignment_count(void *assignment)")
   val assignmentTopicAt     = f("const char *xkafka_assignment_topic_at(void *assignment, size_t index)")
   val assignmentPartitionAt = f("int32_t xkafka_assignment_partition_at(void *assignment, size_t index)")
@@ -200,6 +198,11 @@ private[librdkafka] final class Shim(library: KoffiLibrary):
     f(
       "int xkafka_async_admin_delete_records(void *client, const char **topics, const int32_t *partitions, const int64_t *offsets, size_t count, " +
         s"int timeout_ms, int32_t *codes, int64_t *low_watermarks, $Error, int32_t *result, $Done)"
+    )
+  val listOffsets =
+    f(
+      "int xkafka_async_admin_list_offsets(void *client, const char **topics, const int32_t *partitions, size_t count, int timeout_ms, " +
+        s"int32_t *codes, int64_t *offsets, $Error, int32_t *result, $Done)"
     )
 
   val describeConfigs =

@@ -309,6 +309,7 @@ final class KafkaClientMapKSuite extends CatsEffectSuite:
             override def createTopics(topics: NonEmptySet[NewTopic]): IO[Unit] = IO.unit
             override def deleteTopics(topics: NonEmptySet[Topic]): IO[Unit]    = IO.unit
             override def createPartitions(topic: Topic, count: Int): IO[Unit]  = IO.unit
+            override def awaitTopics(topics: NonEmptySet[Topic]): IO[Unit]     = IO.unit
             override def describeCluster: IO[ClusterDescription]               = IO.pure(cluster)
             override def describeTopics(topics: NonEmptySet[Topic]): IO[NonEmptyMap[Topic, Either[KafkaException, TopicDescription]]] =
               IO.pure(topics.toNonEmptyList.map(_ -> Right(topicDescription)).toNem)

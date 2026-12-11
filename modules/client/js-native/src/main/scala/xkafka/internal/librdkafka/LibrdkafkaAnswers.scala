@@ -26,12 +26,12 @@ package librdkafka
 import cats.data.NonEmptyList
 import cats.syntax.all.*
 
-/** What deleting records answered. */
-private[xkafka] enum DeletedRecords:
+/** What deleting records, or listing partitions' latest offsets, answered. */
+private[xkafka] enum OffsetAnswers:
   /** One failure for the whole call, with librdkafka's code for it. */
   case Refused(failure: KafkaException.BackendFailure, code: Int)
 
-  /** A code and low watermark for each requested partition, in request order; `Failures.NoAnswer` where the result left one out. */
+  /** A code and offset for each requested partition, in request order; `Failures.NoAnswer` where the result left one out. */
   case Answered(results: Vector[(Int, Long)])
 
 /** One described topic: its error code and text, and its entries when the code is 0. */
@@ -125,25 +125,40 @@ private[librdkafka] object LibrdkafkaAnswers:
   def polled(kinds: Vector[Int])(record: Int => driver.PolledRecord, end: Int => driver.PartitionEnd): driver.Polled =
     driver.Polled(kinds.indices.filter(kinds(_) == 1).map(record).toList, kinds.indices.filter(kinds(_) == 2).map(end).toList)
 
-  // _NOENT, which librdkafka reports when deleting records finds no leader for any requested partition.
+  // _NOENT, which librdkafka reports when deleting records or listing offsets finds no leader for any requested partition, as it does for a topic
+  // it does not know yet.
   private val NoLeadersFound = -156
 
   /** librdkafka fails the whole call where no requested partition exists, and answers each one where only some do. */
-  def deleted(cuts: Vector[(TopicPartition, Offset)], answer: DeletedRecords, errorString: Int => String): Vector[Either[KafkaException, Offset]] =
+  def deleted(cuts: Vector[(TopicPartition, Offset)], answer: OffsetAnswers, errorString: Int => String): Vector[Either[KafkaException, Offset]] =
+    offsets(cuts.map(_._1), answer, "low watermark", errorString)
+
+  /** Each partition's latest offset, as its leader answered it, in request order, and as for deleting records where no partition has a leader. */
+  def latest(partitions: Vector[TopicPartition], answer: OffsetAnswers, errorString: Int => String): Vector[Either[KafkaException, Offset]] =
+    offsets(partitions, answer, "latest offset", errorString)
+
+  /** Each partition's offset where its code is 0, the failure its code names otherwise, and an unknown partition for each where none had a leader.
+    */
+  private def offsets(
+      partitions: Vector[TopicPartition],
+      answer: OffsetAnswers,
+      field: String,
+      errorString: Int => String
+  ): Vector[Either[KafkaException, Offset]] =
     answer match
-      case DeletedRecords.Refused(failure, NoLeadersFound) =>
+      case OffsetAnswers.Refused(failure, NoLeadersFound) =>
         val unknown =
           new KafkaException.BackendFailure(
             failure.getMessage,
             Some(ErrorCode.UnknownTopicOrPartition),
             Some(ErrorCode.UnknownTopicOrPartition.retriable)
           )
-        cuts.map(_ => Left(unknown))
-      case DeletedRecords.Refused(failure, _) => throw failure
-      case DeletedRecords.Answered(results)   => cuts.zip(results).map:
-          case ((topicPartition, _), (code, low)) => code match
+        partitions.map(_ => Left(unknown))
+      case OffsetAnswers.Refused(failure, _) => throw failure
+      case OffsetAnswers.Answered(results)   => partitions.zip(results).map:
+          case (topicPartition, (code, offset)) => code match
               case Failures.NoAnswer => throw new KafkaException.InvalidBackendResponse(s"no answer for partition ${topicPartition.show}")
-              case 0                 => Right(Offset.from(low).fold(error => throw invalid("low watermark", low, error), identity))
+              case 0                 => Right(Offset.from(offset).fold(error => throw invalid(field, offset, error), identity))
               case code              =>
                 val classified = ErrorCode.fromLibrdkafka(code)
                 Left(new KafkaException.BackendFailure(errorString(code), Some(classified), Some(classified.retriable)))

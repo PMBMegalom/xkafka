@@ -82,6 +82,42 @@ static void create(rd_kafka_t *client, const char *topic) {
         rd_kafka_NewTopic_destroy(made);
 }
 
+/* Waits until each partition's leader answers for its latest offset, as xkafka's createTopics does, since an idempotent producer writing to a
+ * partition its leader does not serve yet can lose its first batch (KAFKA-14359). */
+static void served(rd_kafka_t *client, const char *topic) {
+        rd_kafka_topic_partition_list_t *asked = rd_kafka_topic_partition_list_new(partitions);
+        for (int partition = 0; partition < partitions; partition++)
+                rd_kafka_topic_partition_list_add(asked, topic, partition)->offset = RD_KAFKA_OFFSET_SPEC_LATEST;
+        rd_kafka_queue_t *queue = rd_kafka_queue_new(client);
+        double deadline = now() + 30;
+        for (;;) {
+                rd_kafka_ListOffsets(client, asked, NULL, queue);
+                rd_kafka_event_t *answer = rd_kafka_queue_poll(queue, 30000);
+                int ready = answer != NULL && !rd_kafka_event_error(answer);
+                if (ready) {
+                        size_t count;
+                        const rd_kafka_ListOffsetsResultInfo_t **infos =
+                            rd_kafka_ListOffsets_result_infos(rd_kafka_event_ListOffsets_result(answer), &count);
+                        ready = count == (size_t)partitions;
+                        for (size_t i = 0; i < count; i++)
+                                if (rd_kafka_ListOffsetsResultInfo_topic_partition(infos[i])->err)
+                                        ready = 0;
+                }
+                if (answer != NULL)
+                        rd_kafka_event_destroy(answer);
+                if (ready)
+                        break;
+                if (now() > deadline) {
+                        fprintf(stderr, "the partitions of %s are not served after 30 s\n", topic);
+                        exit(1);
+                }
+                struct timespec pause = {0, 100 * 1000 * 1000};
+                nanosleep(&pause, NULL);
+        }
+        rd_kafka_queue_destroy(queue);
+        rd_kafka_topic_partition_list_destroy(asked);
+}
+
 static void produce(const char *topic) {
         char error[512], key[32];
         char *value = malloc(value_bytes);
@@ -91,6 +127,7 @@ static void produce(const char *topic) {
         rd_kafka_conf_set_dr_msg_cb(conf, on_delivery);
         rd_kafka_t *producer = rd_kafka_new(RD_KAFKA_PRODUCER, conf, error, sizeof error);
         create(producer, topic);
+        served(producer, topic);
         double start = now();
         for (int n = 0; n < records; n++) {
                 snprintf(key, sizeof key, "key-%d", n % keys);

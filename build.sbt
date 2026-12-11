@@ -5,7 +5,7 @@ import NativeLibraries._
 import Rocksdb._
 
 ThisBuild / scalaVersion     := "3.9.0"
-ThisBuild / tlBaseVersion    := "0.8"
+ThisBuild / tlBaseVersion    := "0.9"
 ThisBuild / organization     := "io.github.pmbmegalom"
 ThisBuild / organizationName := "Piermatteo Barambani Megalom"
 ThisBuild / homepage         := Some(url("https://github.com/PMBMegalom/xkafka"))

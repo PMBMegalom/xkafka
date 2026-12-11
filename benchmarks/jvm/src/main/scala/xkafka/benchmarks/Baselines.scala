@@ -25,14 +25,17 @@ import java.time.Duration
 import java.util.Properties
 import java.util.concurrent.atomic.AtomicLong
 
+import scala.annotation.tailrec
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 import cats.effect.IO
 import cats.syntax.all.*
-import org.apache.kafka.clients.admin.{Admin, NewTopic}
+import org.apache.kafka.clients.admin.{Admin, NewTopic, OffsetSpec}
 import org.apache.kafka.clients.consumer.{ConsumerConfig, KafkaConsumer}
 import org.apache.kafka.clients.producer.{KafkaProducer, ProducerConfig, ProducerRecord}
+import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.serialization.{Deserializer, LongDeserializer, Serdes, StringDeserializer, StringSerializer}
 import org.apache.kafka.streams.{KafkaStreams, StreamsBuilder, StreamsConfig}
 import org.apache.kafka.streams.kstream.{Consumed, Grouped, Materialized, Produced, TimeWindows}
@@ -51,7 +54,9 @@ private[benchmarks] object Baselines:
     val counts = s"kafka-bench-counts-${run.suffix}"
     val window = s"kafka-bench-windows-${run.suffix}"
     val admin  = Admin.create(properties(run, Map.empty))
-    try admin.createTopics(List(input, plain, counts, window).map(new NewTopic(_, run.partitions, 1.toShort)).asJava).all().get()
+    try
+      admin.createTopics(List(input, plain, counts, window).map(new NewTopic(_, run.partitions, 1.toShort)).asJava).all().get()
+      served(admin, List(input, plain, counts, window), run.partitions, System.nanoTime() + 30.seconds.toNanos)
     finally admin.close()
     List(
       ("kafka-clients", "produce", produce(run, input)),
@@ -60,6 +65,16 @@ private[benchmarks] object Baselines:
       ("kafka-streams", "streams counting in a store", stateful(run, input, counts)),
       ("kafka-streams", "streams counting in windows", windowed(run, input, window))
     )
+
+  /** Waits until each partition's leader answers for its latest offset, as xkafka's `createTopics` does, since an idempotent producer writing to a
+    * partition its leader does not serve yet can lose its first batch (KAFKA-14359).
+    */
+  @tailrec private def served(admin: Admin, topics: List[String], partitions: Int, deadline: Long): Unit =
+    val latest = topics.flatMap(topic => (0 until partitions).map(new TopicPartition(topic, _) -> OffsetSpec.latest())).toMap.asJava
+    if Try(admin.listOffsets(latest).all().get()).isFailure then
+      if System.nanoTime() > deadline then throw new IllegalStateException(s"the partitions of ${topics.mkString(", ")} are not served after 30 s")
+      Thread.sleep(100)
+      served(admin, topics, partitions, deadline)
 
   private def produce(run: Run, topic: String): Timing =
     val producer = new KafkaProducer[String, String](properties(run, Map.empty), new StringSerializer, new StringSerializer)
