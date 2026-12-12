@@ -538,23 +538,26 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
   /** Refuses times before 1970, which Kafka cannot hold: the Java client refuses them, and librdkafka would take -1 and -2 for the latest and
     * earliest offsets.
     */
-  private def before1970(times: List[Timestamp]): F[Unit] =
-    times.find(_.epochMillis < 0L).traverse_(time => F.raiseError(new IllegalArgumentException(s"Kafka holds no time before 1970, was $time")))
+  private def before1970(times: List[Timestamp]): F[Unit] = earlierThan1970(times).traverse_(F.raiseError)
 
-  /** Refuses a record's time of 1970-01-01T00:00:00Z itself, which librdkafka takes for none and writes as the time it sends the record at, so no
-    * backend writes a time another would write otherwise. The streams engine's producers write it, as the time a record of their input carried.
+  private def earlierThan1970(times: List[Timestamp]): Option[IllegalArgumentException] =
+    times.find(_.epochMillis < 0L).map(time => new IllegalArgumentException(s"Kafka holds no time before 1970, was $time"))
+
+  /** Why a record cannot be written as it is, checked before it is serialized: a time before 1970; a time of 1970-01-01T00:00:00Z itself, which
+    * librdkafka takes for none and writes as the time it sends the record at, so no backend writes a time another would write otherwise, though the
+    * streams engine's producers write it, as the time a record of their input carried; or a header name holding NUL, since librdkafka gives names
+    * back only up to it.
     */
-  private def atEpoch(time: Option[Timestamp]): F[Unit] =
-    time.filter(_.epochMillis == 0L && !forStreams).traverse_ : at =>
-      F.raiseError(new IllegalArgumentException(s"a record's time must be after 1970-01-01T00:00:00Z, was $at"))
-
-  /** Refuses a header name holding NUL, since librdkafka gives names back only up to it, so no backend writes one. */
-  private def nulInHeaderName(headers: Headers): F[Unit] =
-    F.defer:
-      headers.values.find(_.key.contains('\u0000')).traverse_ : header =>
+  private def refusal(time: Option[Timestamp], headers: Headers): Option[IllegalArgumentException] =
+    def atEpoch =
+      time.filter(_.epochMillis == 0L && !forStreams)
+        .map(at => new IllegalArgumentException(s"a record's time must be after 1970-01-01T00:00:00Z, was $at"))
+    def nulInName =
+      headers.values.find(_.key.contains('\u0000')).map: header =>
         // Written out char by char, and only once refused: String.replace of a NUL throws on Scala Native on Linux, as CI found.
         val shown = header.key.flatMap(char => if char == '\u0000' then "\\u0000" else char.toString)
-        F.raiseError(new IllegalArgumentException(s"a header name cannot hold the character NUL, was '$shown'"))
+        new IllegalArgumentException(s"a header name cannot hold the character NUL, was '$shown'")
+    earlierThan1970(time.toList).orElse(atEpoch).orElse(nulInName)
 
   /** Asks again after a failure the broker may get over, waiting 100 ms and twice as long each time up to a second, as the Java consumer does. */
   private def untilAnswered[A](request: F[A], attempt: Int): F[A] =
@@ -680,7 +683,7 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
       * found no room for are reported as timed out.
       */
     private def send(records: NonEmptyList[ProducerRecord[K, V]]): F[(Option[Throwable], F[Vector[Either[KafkaException, RecordMetadata]]])] =
-      records.traverse(encodeRecord).flatMap: encoded =>
+      encodeAll(records).flatMap: encoded =>
         F.uncancelable: poll =>
           for
             batch  <- client(driver.batch(encoded.size))
@@ -744,8 +747,31 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
         F.bracket(deliveries.waiting.update(_ + 1))(_ => F.race(delivered, failed).void)(_ => deliveries.waiting.update(_ - 1))
       else client(driver.awaitDeliveries(batch, DeliveryPollTimeoutMillis)).flatMap(pending => if pending == 0 then F.unit else awaitDelivery(batch))
 
+    /** How the serializers write without an effect, where both do. */
+    private val pureSerializers = (settings.keySerializer.pureSerialize, settings.valueSerializer.pureSerialize).tupled
+
+    /** The records encoded in order, failing with the first that cannot be. Where both serializers write without an effect, as this library's own do,
+      * the whole batch is encoded in one step instead of a few for each record.
+      */
+    private def encodeAll(records: NonEmptyList[ProducerRecord[K, V]]): F[NonEmptyList[EncodedRecord]] =
+      pureSerializers.fold(records.traverse(encodeRecord)): (keyOf, valueOf) =>
+        F.delay:
+          records.map: record =>
+            refusal(record.timestamp, record.headers) match
+              case Some(refused) => throw refused
+              case None          =>
+                val (topic, headers) = (record.topic, record.headers)
+                EncodedRecord(
+                  topic,
+                  record.partition,
+                  record.timestamp,
+                  headers,
+                  keyOf(topic, headers, record.key),
+                  valueOf(topic, headers, record.value)
+                )
+
     private def encodeRecord(record: ProducerRecord[K, V]): F[EncodedRecord] =
-      before1970(record.timestamp.toList) *> atEpoch(record.timestamp) *> nulInHeaderName(record.headers) *>
+      F.defer(refusal(record.timestamp, record.headers).fold(F.unit)(F.raiseError)) *>
         (
           settings.keySerializer.serialize(record.topic, record.headers, record.key),
           settings.valueSerializer.serialize(record.topic, record.headers, record.value)
@@ -1051,68 +1077,111 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
         // created afterwards, so this keeps polling for it.
         case failure: KafkaException.BackendFailure if failure.code.contains(ErrorCode.UnknownTopicOrPartition) => Nil
 
-    /** Decodes a poll's records, checking each topic name the poll names once, as its records share a few. */
+    private val pureDeserializers = (settings.keyDeserializer.pureDeserialize, settings.valueDeserializer.pureDeserialize).tupled
+
+    /** Decodes a poll's records in order, failing with the first that cannot be. What its records share, as they share a few topics and leases, is
+      * built once: each topic name checked, and each lease's membership. Where both deserializers read without an effect, as this library's own do,
+      * the whole poll is decoded in one step instead of a few for each record.
+      */
     private def decodeAll(reads: Chunk[ReadRecord]): F[Chunk[CommittableConsumerRecord[F, K, V]]] =
-      F.delay(reads.foldLeft(Map.empty[String, Either[KafkaException, Topic]])((checked, read) =>
+      pureDeserializers match
+        case Some((keyOf, valueOf)) => F.delay:
+            val (topics, memberships) = (topicsOf(reads), membershipsOf(reads))
+            reads.map: read =>
+              val source  = read.record
+              val checked = reported(read, topics(source.topic))
+              val key     = valid(keyOf(checked._1, source.headers, source.key))
+              built(read, checked, memberships(read.lease), key, valid(valueOf(checked._1, source.headers, source.value)))
+        case None => F.delay((topicsOf(reads), membershipsOf(reads))).flatMap: (topics, memberships) =>
+            reads.traverse(read => decode(read, topics(read.record.topic), memberships(read.lease)))
+
+    private def topicsOf(reads: Chunk[ReadRecord]): Map[String, Either[KafkaException, Topic]] =
+      reads.foldLeft(Map.empty[String, Either[KafkaException, Topic]])((checked, read) =>
         val name = read.record.topic
         if checked.contains(name) then checked else checked.updated(name, Topic.from(name).leftMap(invalidBackendValue("topic", name, _)))
-      )).flatMap(topics => reads.traverse(read => decode(read, topics(read.record.topic))))
+      )
 
-    private def decode(read: ReadRecord, checked: Either[KafkaException, Topic]): F[CommittableConsumerRecord[F, K, V]] =
+    /** What a transaction records the offsets read under each lease against, one for all the poll's records read under it. */
+    private def membershipsOf(reads: Chunk[ReadRecord]): Map[Option[Lease], GroupMembership[F]] =
+      reads.foldLeft(Map.empty[Option[Lease], GroupMembership[F]])((built, read) =>
+        if built.contains(read.lease) then built
+        else
+          built.updated(read.lease, leases.membership(DriverConsumer.this, read.lease, groupHandle, releaseGroupMetadata, Some(committedElsewhere)))
+      )
+
+    private def valid[A](result: Either[Throwable, A]): A = result.fold(error => throw error, identity)
+
+    /** What the backend reported of `read`, which only an invalid answer fails, by throwing. */
+    private def reported(read: ReadRecord, checked: Either[KafkaException, Topic]): (Topic, Partition, Offset, Offset, Option[LeaderEpoch]) =
+      val source = read.record
+      val offset = valid(Offset.from(source.offset).leftMap(invalidBackendValue("offset", source.offset, _)))
+      (
+        valid(checked),
+        valid(Partition.from(source.partition).leftMap(invalidBackendValue("partition", source.partition, _))),
+        offset,
+        valid(offset.next.leftMap(invalidBackendValue("next offset", source.offset, _))),
+        epoch("leader epoch", source.leaderEpoch)
+      )
+
+    private def decode(
+        read: ReadRecord,
+        checked: Either[KafkaException, Topic],
+        membership: GroupMembership[F]
+    ): F[CommittableConsumerRecord[F, K, V]] =
       val source = read.record
       for
-        // The checks of what the backend reported, which only an invalid answer fails, in one step.
-        (topic, partition, offset, portableNextOffset, leaderEpoch) <-
-          F.delay:
-            def valid[A](result: Either[KafkaException, A]): A = result.fold(error => throw error, identity)
-            val offset = valid(Offset.from(source.offset).leftMap(invalidBackendValue("offset", source.offset, _)))
-            (
-              valid(checked),
-              valid(Partition.from(source.partition).leftMap(invalidBackendValue("partition", source.partition, _))),
-              offset,
-              valid(offset.next.leftMap(invalidBackendValue("next offset", source.offset, _))),
-              epoch("leader epoch", source.leaderEpoch)
-            )
-        key   <- settings.keyDeserializer.deserialize(topic, source.headers, source.key)
-        value <- settings.valueDeserializer.deserialize(topic, source.headers, source.value)
-      yield
-        val topicPartition = TopicPartition(topic, partition)
-        val record         =
-          ConsumerRecord(
-            topicPartition,
-            offset,
-            source.timestamp.flatMap(recordTimestamp(source.timestampType, _)),
-            key,
-            value,
-            source.headers,
-            leaderEpoch,
-            source.key.map(_.size),
-            source.value.map(_.size)
-          )
-        val committable =
-          new CommittableOffset[F]:
-            override val topicPartition: TopicPartition = TopicPartition(topic, partition)
+        // The checks of what the backend reported in one step.
+        reported <- F.delay(reported(read, checked))
+        key      <- settings.keyDeserializer.deserialize(reported._1, source.headers, source.key)
+        value    <- settings.valueDeserializer.deserialize(reported._1, source.headers, source.value)
+      yield built(read, reported, membership, key, value)
 
-            override val nextOffset: Offset = portableNextOffset
+    private def built(
+        read: ReadRecord,
+        reported: (Topic, Partition, Offset, Offset, Option[LeaderEpoch]),
+        shared: GroupMembership[F],
+        key: K,
+        value: V
+    ): CommittableConsumerRecord[F, K, V] =
+      val (topic, partition, offset, portableNextOffset, leaderEpoch) = reported
 
-            override val leaderEpoch: Option[LeaderEpoch] = record.leaderEpoch
+      val source         = read.record
+      val topicPartition = TopicPartition(topic, partition)
+      val record         =
+        ConsumerRecord(
+          topicPartition,
+          offset,
+          source.timestamp.flatMap(recordTimestamp(source.timestampType, _)),
+          key,
+          value,
+          source.headers,
+          leaderEpoch,
+          source.key.map(_.size),
+          source.value.map(_.size)
+        )
+      val committable =
+        new CommittableOffset[F]:
+          override val topicPartition: TopicPartition = record.topicPartition
 
-            override val committer: OffsetCommitter[F] = offsetCommitter
+          override val nextOffset: Offset = portableNextOffset
 
-            override private[xkafka] val lease: Option[Lease] = read.lease
+          override val leaderEpoch: Option[LeaderEpoch] = record.leaderEpoch
 
-            // Neither a lease that has ended nor a seek made since the record was fetched lets it be handed out, as `records` hands out none such.
-            // Built only when asked for, by a partition's stream: the plain record stream hands out a poll's records without them.
-            override private[xkafka] def stillHeld: Option[F[Boolean]] = Some(DriverConsumer.this.stillHeld(read))
+          override val committer: OffsetCommitter[F] = offsetCommitter
 
-            override private[xkafka] def handingOut: Option[F[Boolean]] = Some(DriverConsumer.this.handingOut(read))
+          override private[xkafka] val lease: Option[Lease] = read.lease
 
-            override private[xkafka] val assignment: Option[Long] = Some(read.number)
+          // Neither a lease that has ended nor a seek made since the record was fetched lets it be handed out, as `records` hands out none such.
+          // Built only when asked for, by a partition's stream: the plain record stream hands out a poll's records without them.
+          override private[xkafka] def stillHeld: Option[F[Boolean]] = Some(DriverConsumer.this.stillHeld(read))
 
-            override private[xkafka] val membership: GroupMembership[F] =
-              leases.membership(DriverConsumer.this, read.lease, groupHandle, releaseGroupMetadata, Some(committedElsewhere))
+          override private[xkafka] def handingOut: Option[F[Boolean]] = Some(DriverConsumer.this.handingOut(read))
 
-        CommittableConsumerRecord(record, committable)
+          override private[xkafka] val assignment: Option[Long] = Some(read.number)
+
+          override private[xkafka] val membership: GroupMembership[F] = shared
+
+      CommittableConsumerRecord(record, committable)
 
     // A member removed from a group it alone was in may find the group gone, which the broker answers as GROUP_ID_NOT_FOUND; it is a member of no
     // group, as where others stay, so it is reported as UNKNOWN_MEMBER_ID, as the Java client reports it on every backend.

@@ -425,15 +425,22 @@ private[xkafka] object Engine:
     * smallest timestamp at the head of its partition, the earliest read of those with equal timestamps.
     */
   private[streams] def byTime[P](records: List[(P, PolledRecord)]): List[(P, PolledRecord)] =
-    val queues = records.zipWithIndex.groupBy(_._1._1).values.map(_.sortBy(_._2)).toList
-    @scala.annotation.tailrec
-    def next(queues: List[List[((P, PolledRecord), Int)]], taken: List[(P, PolledRecord)]): List[(P, PolledRecord)] =
-      queues.filter(_.nonEmpty) match
-        case Nil       => taken.reverse
-        case remaining =>
-          val head = remaining.minBy(queue => (queue.head._1._2.timestamp.getOrElse(-1L), queue.head._2))
-          next(remaining.map(queue => if queue eq head then queue.tail else queue), head.head._1 :: taken)
-    next(queues, Nil)
+    // One partition's records, as most polls of a task hold, are already in the order it was read.
+    if records.forall(_._1 == records.head._1) then records
+    else
+      val queues = records.zipWithIndex.groupBy(_._1._1).values.map(_.sortBy(_._2)).toList
+      def before(record: ((P, PolledRecord), Int), other: ((P, PolledRecord), Int)): Boolean =
+        val at      = record._1._2.timestamp.getOrElse(-1L)
+        val otherAt = other._1._2.timestamp.getOrElse(-1L)
+        at < otherAt || at == otherAt && record._2 < other._2
+      @scala.annotation.tailrec
+      def next(queues: List[List[((P, PolledRecord), Int)]], taken: List[(P, PolledRecord)]): List[(P, PolledRecord)] =
+        queues.filter(_.nonEmpty) match
+          case Nil       => taken.reverse
+          case remaining =>
+            val head = remaining.reduceLeft((earliest, queue) => if before(queue.head, earliest.head) then queue else earliest)
+            next(remaining.map(queue => if queue eq head then queue.tail else queue), head.head._1 :: taken)
+      next(queues, Nil)
 
   /** The tasks a state directory holds stores of, by the id each was recorded under, which names a task as `<sub-topology>_<partition>`. */
   private[streams] def heldTasks(held: Map[String, Map[String, Long]]): Map[TaskId, Map[String, Long]] =
@@ -1018,19 +1025,21 @@ private[xkafka] object Engine:
         def punctuated(live: Live[F]): F[(Live[F], Vector[TaskOutput])] =
           if !live.task.punctuates then F.pure((live, Vector.empty))
           else live.task.punctuate(live.state, clock.toMillis).map((state, out) => (live.copy(state = state), out))
+        // Where each partition has read to is the last of its records, so it is noted once for each partition after them, not after each.
+        def readTo(inputs: Map[TopicPartition, Input], records: List[(TopicPartition, PolledRecord)]): Map[TopicPartition, Input] =
+          records.groupMapReduce(_._1)(_._2)((_, later) => later).foldLeft(inputs):
+            case (inputs, (partition, last)) =>
+              val input = inputs(partition)
+              inputs.updated(partition, Input(last.offset + 1, Some((last.offset + 1, last.leaderEpoch)), input.committed, input.purged))
         running.tasks.toList.filter((id, live) => byTask.contains(id) || live.task.punctuates).parTraverseN(concurrency): (id, live) =>
-          Engine.byTime(byTask.getOrElse(id, Nil)).foldLeftM((live, Vector.empty[TaskOutput])):
-            case ((live, written), (partition, record)) => live.task.process(live.state, inputOf(record), clock.toMillis).flatMap: (state, out) =>
-                val read =
-                  Input(
-                    record.offset + 1,
-                    Some((record.offset + 1, record.leaderEpoch)),
-                    live.inputs(partition).committed,
-                    live.inputs(partition).purged
-                  )
-                punctuated(live.copy(state = state, inputs = live.inputs.updated(partition, read)))
-                  .map((after, more) => (after, written ++ out ++ more))
-          .flatMap((after, written) => punctuated(after).map((done, more) => id -> (done, written ++ more)))
+          val records = byTask.getOrElse(id, Nil)
+          Engine.byTime(records).foldLeftM((live, Vector.empty[TaskOutput])):
+            case ((live, written), (_, record)) => live.task.process(live.state, inputOf(record), clock.toMillis).flatMap: (state, out) =>
+                if live.task.punctuates then punctuated(live.copy(state = state)).map((after, more) => (after, written ++ out ++ more))
+                else F.pure((live.copy(state = state), written ++ out))
+          .flatMap((after, written) =>
+            punctuated(after.copy(inputs = readTo(after.inputs, records))).map((done, more) => id -> (done, written ++ more))
+          )
       .flatMap: done =>
         val written = done.flatMap(_._2._2)
         written.traverse(recordOf).flatMap(records => NonEmptyList.fromList(records).traverse(write))

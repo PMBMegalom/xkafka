@@ -237,6 +237,33 @@ final class DriverClientSuite extends CatsEffectSuite:
       assert(written.left.exists(_.isInstanceOf[IllegalArgumentException]), written)
       assertEquals(enqueued, Vector.empty, "nothing reached the driver")
 
+  test("records are refused alike whether their serializers have an effect or not, the first refused deciding, and none reaches the client"):
+    // Serializing through an effect of its own, which the producer cannot write a batch at once with.
+    val effectful = Serializer.instance[IO, String]((topic, headers, value) => Serializer.utf8[IO].serialize(topic, headers, value))
+    val settings  = List(producerSettings, ProducerSettings.from(client, effectful, effectful).toOption.get)
+    val records   =
+      NonEmptyList.of(
+        ProducerRecord(events, "k", "a"),
+        ProducerRecord(events, "k", "b").copy(headers = Headers(Header("trace\u0000id", None))),
+        ProducerRecord(events, "k", "c").copy(timestamp = Some(Timestamp.fromEpochMillis(-1L)))
+      )
+    settings.traverse: settings =>
+      FakeDriver().flatMap: fake =>
+        (new DriverClient[IO](fake).producer(settings).use(_.produce(records).attempt), fake.enqueued).tupled
+    .map: outcomes =>
+      outcomes.foreach: (written, enqueued) =>
+        assertEquals(written.void.leftMap(_.getMessage), Left("a header name cannot hold the character NUL, was 'trace\\u0000id'"))
+        assertEquals(enqueued, Vector.empty)
+
+  test("a serializer that throws fails the produce, which does not throw itself"):
+    val throwing = Serializer.utf8[IO].contramap[String](value => if value == "bad" then throw new IllegalStateException("bad") else value)
+    val settings = ProducerSettings.from(client, Serializer.utf8[IO], throwing).toOption.get
+    FakeDriver().flatMap: fake =>
+      new DriverClient[IO](fake).producer(settings).use: producer =>
+        IO(producer.produce(values("a", "bad"))).attempt.flatMap: made =>
+          assert(made.isRight, made)
+          made.toOption.get.attempt.map(produced => assertEquals(produced.void.leftMap(_.getMessage), Left("bad")))
+
   test("records waiting in a partition's stream when it seeks are not handed out after the seek, as no record fetched before it is"):
     FakeDriver().flatMap: fake =>
       new DriverClient[IO](fake).consumer(consumerSettings, topics).use: consumer =>
@@ -270,15 +297,34 @@ final class DriverClientSuite extends CatsEffectSuite:
             _       <- consumer.records.take(1).compile.drain *> fake.until(_.contains("unassign")).timeout(10.seconds)
           yield assertEquals(stalled, 0)
 
-  test("a record whose topic or offset the backend reported invalid fails the stream as an invalid backend answer"):
+  test("a record whose topic or offset the backend reported invalid fails the stream as an invalid backend answer, before it is deserialized"):
+    // Deserializing through an effect of its own, which the consumer cannot read a poll at once with, and failing on every record.
+    val effectful = Deserializer.instance[IO, String]((topic, headers, read) => Deserializer.utf8[IO].deserialize(topic, headers, read))
+    val failing   = Serde.long[IO].deserializer.map(_.toString)
+    val each      = List(consumerSettings, reading(effectful, effectful), reading(Deserializer.utf8[IO], failing))
     // With fencing, a record of a partition the consumer was never assigned is dropped before it is decoded, so the bad name is read without it.
-    List(("events", -5L, consumerSettings), ("not a topic", 0L, consumerSettings.withoutAssignmentFencing)).traverse_ { (topic, offset, settings) =>
+    each.flatMap(settings => List(("events", -5L, settings), ("not a topic", 0L, settings.withoutAssignmentFencing))).traverse_ {
+      (topic, offset, settings) =>
+        FakeDriver().flatMap: fake =>
+          new DriverClient[IO](fake).consumer(settings, topics).use: consumer =>
+            for
+              _       <- fake.assign *> fake.until(_.count(_ == "assign") == 1) *> fake.deliver(topic, offset)
+              outcome <- consumer.records.take(1).compile.lastOrError.timeout(10.seconds).attempt
+            yield assert(outcome.left.exists(_.isInstanceOf[KafkaException.InvalidBackendResponse]), s"$topic at $offset: $outcome")
+    }
+
+  test("a record its deserializers cannot read fails the stream alike whether they have an effect or not, as one that throws does"):
+    val long      = Serde.long[IO].deserializer.map(_.toString)
+    val effectful = Deserializer.instance[IO, String]((topic, headers, read) => long.deserialize(topic, headers, read))
+    val throwing  = Deserializer.utf8[IO].map[String](_ => throw new IllegalStateException("bad"))
+    val held      = "a long is 8 bytes, but a record of topic 'events' held 1"
+    List(long -> held, effectful -> held, throwing -> "bad").traverse_ { (value, expected) =>
       FakeDriver().flatMap: fake =>
-        new DriverClient[IO](fake).consumer(settings, topics).use: consumer =>
+        new DriverClient[IO](fake).consumer(reading(Deserializer.utf8[IO], value), topics).use: consumer =>
           for
-            _       <- fake.assign *> fake.until(_.count(_ == "assign") == 1) *> fake.deliver(topic, offset)
+            _       <- fake.assign *> fake.until(_.count(_ == "assign") == 1) *> fake.deliver(0L)
             outcome <- consumer.records.take(1).compile.lastOrError.timeout(10.seconds).attempt
-          yield assert(outcome.left.exists(_.isInstanceOf[KafkaException.InvalidBackendResponse]), s"$topic at $offset: $outcome")
+          yield assertEquals(outcome.void.leftMap(_.getMessage), Left(expected))
     }
 
   test("records polled but not yet handed out when the consumer seeks are not handed out after the seek, as no record fetched before it is"):
@@ -310,6 +356,20 @@ final class DriverClientSuite extends CatsEffectSuite:
           assert(illegalGeneration(stillRevoked), s"reassigning the partition should not revive an earlier offset, got $stillRevoked")
           assertEquals(current, Right(()))
           assertEquals(sent, 1, "only the offset read under the current assignment should reach the client")
+
+  test("offsets read in one poll under the leases of two partitions are each recorded under their own, so revoking one leaves the other's"):
+    val other = LeaseKey("events", 1)
+    FakeDriver().flatMap: fake =>
+      transactional(fake, consumerSettings): (producer, consumer) =>
+        for
+          _       <- fake.assign(List(partition, other)) *> fake.until(_.count(_ == "assign") == 1)
+          read    <- fake.deliverTogether(List(0 -> 0L, 1 -> 0L)) *> consumer.records.chunks.take(1).compile.lastOrError
+          _       <- fake.revoke(List(other)) *> fake.until(_.contains("unassign"))
+          outcome <- read.traverse(recorded(producer, _))
+        yield
+          assertEquals(read.map(_.record.topicPartition.partition.value).toList, List(0, 1), "both records should come in one poll")
+          assertEquals(outcome.head, Some(Right(())))
+          assert(outcome.last.exists(illegalGeneration), s"an offset of the revoked partition should be rejected, got ${outcome.last}")
 
   test("with assignment fencing off, an offset read under a revoked assignment is still recorded, as it was before fencing"):
     FakeDriver().flatMap: fake =>
@@ -881,6 +941,8 @@ final class DriverClientSuite extends CatsEffectSuite:
 
   private val group = ConsumerGroup.from("fake").toOption.get
 
+  private def reading[K, V](key: Deserializer[IO, K], value: Deserializer[IO, V]) = ConsumerSettings.from(client, group, key, value).toOption.get
+
   private val eventsZero = TopicPartition(events, Partition.from(0).toOption.get)
 
   private def eventsAt(partition: Int): TopicPartition = TopicPartition(events, Partition.from(partition).toOption.get)
@@ -937,7 +999,7 @@ final class DriverClientSuite extends CatsEffectSuite:
       batches: Ref[IO, Map[Int, Vector[EncodedRecord]]],
       flushed: Ref[IO, Set[Int]],
       log: Ref[IO, Vector[String]],
-      queued: Ref[IO, List[PolledRecord]],
+      queued: Ref[IO, List[List[PolledRecord]]],
       pendingRebalances: Ref[IO, List[Rebalance[Int]]],
       inPoll: Ref[IO, Option[IO[Unit]]],
       holds: Ref[IO, List[Deferred[IO, Unit]]],
@@ -968,9 +1030,13 @@ final class DriverClientSuite extends CatsEffectSuite:
     def until(condition: Vector[String] => Boolean): IO[Unit] =
       calls.map(condition).flatMap(done => if done then IO.unit else IO.sleep(5.millis) *> until(condition))
 
-    def assign: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(1, 1, List(partition)))
+    def assign: IO[Unit] = assign(List(partition))
 
-    def revoke: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(0, 0, List(partition)))
+    def assign(partitions: List[LeaseKey]): IO[Unit] = pendingRebalances.update(_ :+ Rebalance(1, 1, partitions))
+
+    def revoke: IO[Unit] = revoke(List(partition))
+
+    def revoke(partitions: List[LeaseKey]): IO[Unit] = pendingRebalances.update(_ :+ Rebalance(0, 0, partitions))
 
     def lose: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(2, 2, List(partition)))
 
@@ -988,21 +1054,15 @@ final class DriverClientSuite extends CatsEffectSuite:
 
     def deliver(offset: Long): IO[Unit] = deliver("events", offset)
 
-    /** Delivers a record of `topic`, which need not be a valid name, as a backend could answer. */
-    def deliver(topic: String, offset: Long): IO[Unit] =
-      queued.update(
-        _ :+ PolledRecord(
-          topic,
-          0,
-          offset,
-          Some(0L),
-          1,
-          0,
-          Some(Chunk.array("k".getBytes)),
-          Some(Chunk.array("v".getBytes)),
-          Headers.fromVector(Vector.empty)
-        )
-      )
+    /** Delivers a record of `topic`, which need not be a valid name, as a backend could answer, in a poll of its own. */
+    def deliver(topic: String, offset: Long): IO[Unit] = queued.update(_ :+ List(polledRecord(topic, 0, offset)))
+
+    /** Delivers a record of each partition of `events` at each offset, all in one poll. */
+    def deliverTogether(records: List[(Int, Long)]): IO[Unit] =
+      queued.update(_ :+ records.map((partition, offset) => polledRecord("events", partition, offset)))
+
+    private def polledRecord(topic: String, partition: Int, offset: Long): PolledRecord =
+      PolledRecord(topic, partition, offset, Some(0L), 1, 0, Some(Chunk.array("k".getBytes)), Some(Chunk.array("v".getBytes)), Headers.empty)
 
     /** Runs `action` inside the next poll, before that poll returns. */
     def duringNextPoll(action: IO[Unit]): IO[Unit] = inPoll.set(Some(action))
@@ -1125,7 +1185,7 @@ final class DriverClientSuite extends CatsEffectSuite:
 
     override def poll(consumer: Client, timeoutMillis: Int, maxRecords: Int): IO[Polled] =
       inPoll.getAndSet(None).flatMap(_.sequence_) *> queued.modify {
-        case head :: tail => (tail, List(head))
+        case head :: tail => (tail, head)
         case Nil          => (Nil, Nil)
       }.flatMap(polled => if polled.isEmpty then IO.sleep(5.millis).as(Polled.empty) else IO.pure(Polled.records(polled)))
 
@@ -1285,7 +1345,7 @@ final class DriverClientSuite extends CatsEffectSuite:
         Ref.of[IO, Map[Int, Vector[EncodedRecord]]](Map.empty),
         Ref.of[IO, Set[Int]](Set.empty),
         Ref.of[IO, Vector[String]](Vector.empty),
-        Ref.of[IO, List[PolledRecord]](Nil),
+        Ref.of[IO, List[List[PolledRecord]]](Nil),
         Ref.of[IO, List[Rebalance[Int]]](Nil),
         Ref.of[IO, Option[IO[Unit]]](None),
         Ref.of[IO, List[Deferred[IO, Unit]]](Nil),

@@ -1175,6 +1175,9 @@ final class EngineSuite extends CatsEffectSuite:
     val records                                       =
       List("a" -> polled("a", 0, 5L), "a" -> polled("a", 1, 1L), "b" -> polled("b", 0, 3L), "b" -> polled("b", 1, 9L), "c" -> polled("c", 0, 5L))
     assertEquals(Engine.byTime(records).map((p, r) => (p, r.offset)), List(("b", 0L), ("a", 0L), ("a", 1L), ("c", 0L), ("b", 1L)))
+    val one = List("a" -> polled("a", 0, 5L), "a" -> polled("a", 1, 1L), "a" -> polled("a", 2, 3L))
+    assertEquals(Engine.byTime(one).map((p, r) => (p, r.offset)), List(("a", 0L), ("a", 1L), ("a", 2L)))
+    assertEquals(Engine.byTime(List.empty[(String, PolledRecord)]), Nil)
 
   test("a restored session store keeps the sessions its clock has not expired, which a record then joins"):
     run(topology = sessioning): world =>
