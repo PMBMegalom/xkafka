@@ -22,6 +22,8 @@
 package xkafka
 package streams
 
+import scala.concurrent.duration.*
+
 import cats.Show
 import cats.arrow.FunctionK
 import cats.effect.{IO, Ref}
@@ -104,6 +106,43 @@ final class RecordStepsSuite extends CatsEffectSuite:
     yield
       assertEquals(pure.map(_._1), Vector("a", "a"))
       assertEquals(effect, pure)
+
+  test(
+    "a windowed aggregation writes the same windows and changelog whether its serdes have an effect or not, and skips a record whose key is written as none"
+  ):
+    def counting(keys: Serde[IO, Option[String]], counts: Serde[IO, Long]): Pipeline[IO] =
+      KStream(Named("read"), in, keys, text).groupByKey(keys, text).windowedBy(TimeWindows.hopping(2.seconds, 1.second, grace = 1.second))
+        .aggregate(Named("c"), Store("counts"), counts)(0L)((_, _, count) => count + 1).toStream(Named("t"))
+        .to(Named("write"), out, Windowed.timeSerde(keys, 2.seconds), counts)
+    val keyless = TaskInput(None, Some(Chunk.array("y".getBytes)), 1500L, traced, "in", 3, 8L)
+    val reads = List(input("a", "x", 1000L), keyless, input("a", "x", 2500L), input("b", "x", 1200L), input("a", "x", 9000L), input("a", "x", 1000L))
+    def outputs(pipeline: Pipeline[IO]) =
+      Task.inMemory[IO]("app", Topology.of(pipeline).orFail.subtopologies.head, 0).flatMap: task =>
+        reads.foldLeft(IO.pure((TaskState.empty, Vector.empty[TaskOutput]))): (done, next) =>
+          done.flatMap((state, so) => task.process(state, next, 0L).map(after => (after._1, so ++ after._2)))
+        .map(_._2.map(o => (o.topic.value, o.partition, o.key.map(_.toList), o.value.map(_.toList), o.timestamp, o.headers)))
+    for
+      pure   <- outputs(counting(text.option, Serde.long[IO]))
+      keys   <- outputs(counting(effectful(text.option), Serde.long[IO]))
+      counts <- outputs(counting(text.option, effectful(Serde.long[IO])))
+    yield
+      assertEquals(keys, pure)
+      assertEquals(counts, pure)
+      val counted = pure.filter(_._1 == "out").map(o => (o._5, o._4.map(bytes => java.nio.ByteBuffer.wrap(bytes.toArray).getLong)))
+      assertEquals(
+        counted,
+        Vector(
+          (1000L, Some(1L)),
+          (1000L, Some(1L)),
+          (2500L, Some(2L)),
+          (2500L, Some(1L)),
+          (1200L, Some(1L)),
+          (1200L, Some(1L)),
+          (9000L, Some(1L)),
+          (9000L, Some(1L))
+        )
+      )
+      assertEquals(pure.map(_._1).distinct.sorted, Vector("app-counts-changelog", "out"))
 
   test("a filter or map that throws fails processing the record, which does not throw itself"):
     def throwing(name: String): Pipeline[IO] =

@@ -1278,8 +1278,26 @@ private[xkafka] final class Task[F[_]](
       clock: Option[Int]
   ): F[Windowing[K, A]] =
     import step.{add, emitOnClose, key, retention, store, value, windows}
-    changelogOf(store.value).flatMap: changelog =>
-      key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
+    val pure = pureAggregate(store.value, key, value)
+    // The window's aggregate, its time, the one it replaces and how it is written, folded around the store read alone where no serde has an effect.
+    def folded(current: TaskState, changelog: Topic, held: Chunk[Byte]): F[(A, Long, Option[A], Option[Chunk[Byte]])] =
+      pure match
+        case Some((_, _, valueOf, readValue)) => storedAt(current, store.value, held).flatMap: stored =>
+            val updated =
+              stored match
+                case None      => Right((step.start(record.key, record.value), record.timestamp, step.initial))
+                case Some(old) => readValue(changelog, Headers.empty, Some(old.value)).map: previous =>
+                    (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
+            updated.map((aggregate, timestamp, replaced) => (aggregate, timestamp, replaced, valueOf(changelog, Headers.empty, aggregate))).liftTo[F]
+        case None => storedAt(current, store.value, held).flatMap:
+            case None      => F.pure((step.start(record.key, record.value), record.timestamp, step.initial))
+            case Some(old) => value.deserializer.deserialize(changelog, Headers.empty, Some(old.value)).map: previous =>
+                (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
+          .flatMap((aggregate, timestamp, replaced) =>
+            value.serializer.serialize(changelog, Headers.empty, aggregate).map(written => (aggregate, timestamp, replaced, written))
+          )
+    def keyed(changelog: Topic, written: Option[Chunk[Byte]]): F[Windowing[K, A]] =
+      written match
         case None        => F.pure((state, Vector.empty, Vector.empty))
         case Some(bytes) =>
           val timer      = Task.timer(store, clock)
@@ -1289,14 +1307,8 @@ private[xkafka] final class Task[F[_]](
           val open       = windows.windowsFor(record.timestamp).filter(_.end > closeTime)
           val updated    =
             open.foldLeftM((timed, Vector.empty[Travelling[Windowed[K], A]], Vector.empty[TaskOutput])):
-              case ((current, forwarded, logged), window) =>
-                val folded =
-                  storedAt(current, store.value, WindowStore.key(bytes, window.start)).flatMap:
-                    case None      => F.pure((step.start(record.key, record.value), record.timestamp, step.initial))
-                    case Some(old) => value.deserializer.deserialize(changelog, Headers.empty, Some(old.value)).map: previous =>
-                        (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
-                folded.flatMap: (aggregate, timestamp, replaced) =>
-                  value.serializer.serialize(changelog, Headers.empty, aggregate).flatMap: written =>
+              case ((current, forwarded, logged), window) => folded(current, changelog, WindowStore.key(bytes, window.start)).flatMap:
+                  (aggregate, timestamp, replaced, written) =>
                     windowPut(current, store.value, retention, changelog, bytes, window.start, written, timestamp).map: (after, log) =>
                       (after, forwarded :+ Travelling(Windowed(record.key, window), aggregate, timestamp, record.headers, replaced), logged :+ log)
           if !emitOnClose then updated
@@ -1311,6 +1323,10 @@ private[xkafka] final class Task[F[_]](
               Option.when(upper >= 0 && moved)((lower, upper))
             updated.flatMap: (after, _, logged) =>
               closed(store.value, key, value, after, closeTime, size, range, record, changelog, now).map((emitted, state) => (state, emitted, logged))
+    (changelogTopics.get(store.value), key.serializer.pureSerialize).tupled match
+      case Some((changelog, keyOf)) => keyed(changelog, keyOf(changelog, Headers.empty, record.key))
+      case None                     => changelogOf(store.value)
+          .flatMap(changelog => key.serializer.serialize(changelog, Headers.empty, record.key).flatMap(keyed(changelog, _)))
 
   /** The sliding windows `step` updates or makes for `record`, as Java's sliding window aggregation does (`KStreamSlidingWindowAggregate`, over a
     * store it can read backwards): a record past its window's grace is dropped; one in the first time difference after 0 goes in the window from 0
