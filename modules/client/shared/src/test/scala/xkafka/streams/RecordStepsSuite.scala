@@ -60,6 +60,35 @@ final class RecordStepsSuite extends CatsEffectSuite:
 
   private def to(stream: KStream.Of[IO, String, String, KeyState.AsRead]) = stream.to(Named("write"), out, text, text)
 
+  test("a task writes the same records to the same repartition, changelog and output topics whether its serializers have an effect or not"):
+    // Serializing through an effect of its own, which a task cannot write a record in one step with.
+    def effectful[A](serde: Serde[IO, A])                          = Serde(Serializer.instance[IO, A](serde.serializer.serialize), serde.deserializer)
+    def counting(keys: Serde[IO, String], counts: Serde[IO, Long]) =
+      read.selectKey(Named("k"))((key, _) => key).groupByKey(Repartition("r"), keys, keys).count(Named("c"), Store("counts")).toStream(Named("t"))
+        .to(Named("write"), out, keys, counts)
+    def outputs(pipeline: Pipeline[IO], subtopology: Int, inputs: List[TaskInput]) =
+      Task.inMemory[IO]("app", Topology.of(pipeline).orFail.subtopologies(subtopology), 0).flatMap: task =>
+        inputs.foldLeft(IO.pure((TaskState.empty, Vector.empty[TaskOutput]))): (done, next) =>
+          done.flatMap((state, so) => task.process(state, next, 0L).map(after => (after._1, so ++ after._2)))
+        .map(_._2.map(o =>
+          (o.topic.value, o.partition, o.key.map(_.toList), o.value.map(_.toList), o.timestamp, o.headers, o.partitionBy.map(_.toList))
+        ))
+    def both(keys: Serde[IO, String], counts: Serde[IO, Long]) =
+      val reads = List(input("a", "x"), input("b", "y"), input("a", "z"))
+      for
+        repartitioned <- outputs(counting(keys, counts), 0, reads)
+        counted       <- outputs(counting(keys, counts), 1, reads.map(_.copy(topic = "app-r-repartition")))
+      yield (repartitioned, counted)
+    for
+      pure   <- both(text, Serde.long[IO])
+      effect <- both(effectful(text), effectful(Serde.long[IO]))
+    yield
+      assertEquals(effect, pure)
+      assertEquals(pure._1.map(_._1).distinct, Vector("app-r-repartition"))
+      assertEquals(pure._2.map(_._1).distinct.sorted, Vector("app-counts-changelog", "out"))
+      val counts = pure._2.filter(_._1 == "out").map(_._4.map(bytes => java.nio.ByteBuffer.wrap(bytes.toArray).getLong))
+      assertEquals(counts, Vector(Some(1L), Some(1L), Some(2L)))
+
   test("filterRecord decides by the record's headers, time and origin, and leaves what it keeps as it is"):
     val byHeader = to(read.filterRecord(Named("f"))(_.headers.get[String]("trace").contains(Right("t1"))))
     val byTime   = to(read.filterRecord(Named("f"))(_.timestamp.epochMillis >= 2000L))

@@ -49,7 +49,7 @@ trait Serializer[F[_], -A]:
       override def serialize(topic: Topic, headers: Headers, value: A): G[Option[Chunk[Byte]]] = fk(self.serialize(topic, headers, value))
       override private[xkafka] def partitionedBy(topic: Topic, headers: Headers, value: A): Option[G[Option[Chunk[Byte]]]] =
         self.partitionedBy(topic, headers, value).map(fk(_))
-      override private[xkafka] def pureSerialize: Option[(Topic, Headers, A) => Option[Chunk[Byte]]] = self.pureSerialize
+      override private[xkafka] val pureSerialize: Option[(Topic, Headers, A) => Option[Chunk[Byte]]] = self.pureSerialize
 
   final def option(using F: Applicative[F]): Serializer[F, Option[A]] =
     new Serializer[F, Option[A]]:
@@ -57,7 +57,7 @@ trait Serializer[F[_], -A]:
         value.fold(F.pure(None))(self.serialize(topic, headers, _))
       override private[xkafka] def partitionedBy(topic: Topic, headers: Headers, value: Option[A]): Option[F[Option[Chunk[Byte]]]] =
         value.flatMap(self.partitionedBy(topic, headers, _))
-      override private[xkafka] def pureSerialize: Option[(Topic, Headers, Option[A]) => Option[Chunk[Byte]]] =
+      override private[xkafka] val pureSerialize: Option[(Topic, Headers, Option[A]) => Option[Chunk[Byte]]] =
         self.pureSerialize.map(write => (topic, headers, value) => value.flatMap(write(topic, headers, _)))
 
   final def contramap[B](f: B => A): Serializer[F, B] =
@@ -65,7 +65,7 @@ trait Serializer[F[_], -A]:
       override def serialize(topic: Topic, headers: Headers, value: B): F[Option[Chunk[Byte]]] = self.serialize(topic, headers, f(value))
       override private[xkafka] def partitionedBy(topic: Topic, headers: Headers, value: B): Option[F[Option[Chunk[Byte]]]] =
         self.partitionedBy(topic, headers, f(value))
-      override private[xkafka] def pureSerialize: Option[(Topic, Headers, B) => Option[Chunk[Byte]]] =
+      override private[xkafka] val pureSerialize: Option[(Topic, Headers, B) => Option[Chunk[Byte]]] =
         self.pureSerialize.map(write => (topic, headers, value) => write(topic, headers, f(value)))
 
 object Serializer:
@@ -89,7 +89,7 @@ object Serializer:
   private def pure[F[_], A](write: (Topic, Headers, A) => Option[Chunk[Byte]])(using F: Applicative[F]): Serializer[F, A] =
     new Serializer[F, A]:
       override def serialize(topic: Topic, headers: Headers, value: A): F[Option[Chunk[Byte]]]       = F.pure(write(topic, headers, value))
-      override private[xkafka] def pureSerialize: Option[(Topic, Headers, A) => Option[Chunk[Byte]]] = Some(write)
+      override private[xkafka] val pureSerialize: Option[(Topic, Headers, A) => Option[Chunk[Byte]]] = Some(write)
 
   def utf8[F[_]: Applicative]: Serializer[F, String] = bytes[F].contramap(value => Chunk.array(value.getBytes(StandardCharsets.UTF_8)))
 
@@ -106,19 +106,19 @@ trait Deserializer[F[_], A]:
   final def mapK[G[_]](fk: FunctionK[F, G]): Deserializer[G, A] =
     new Deserializer[G, A]:
       override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): G[A] = fk(self.deserialize(topic, headers, bytes))
-      override private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]] = self.pureDeserialize
+      override private[xkafka] val pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]] = self.pureDeserialize
 
   final def option(using F: Applicative[F]): Deserializer[F, Option[A]] =
     new Deserializer[F, Option[A]]:
       override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[Option[A]] =
         if bytes.isEmpty then F.pure(None) else F.map(self.deserialize(topic, headers, bytes))(Some(_))
-      override private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, Option[A]]] =
+      override private[xkafka] val pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, Option[A]]] =
         self.pureDeserialize.map(read => (topic, headers, bytes) => if bytes.isEmpty then Right(None) else read(topic, headers, bytes).map(Some(_)))
 
   final def map[B](f: A => B)(using F: Functor[F]): Deserializer[F, B] =
     new Deserializer[F, B]:
       override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[B] = F.map(self.deserialize(topic, headers, bytes))(f)
-      override private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, B]] =
+      override private[xkafka] val pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, B]] =
         self.pureDeserialize.map(read => (topic, headers, bytes) => read(topic, headers, bytes).map(f))
 
 object Deserializer:
@@ -144,7 +144,7 @@ object Deserializer:
   )(using F: ApplicativeThrow[F]): Deserializer[F, A] =
     new Deserializer[F, A]:
       override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[A] = F.fromEither(read(topic, headers, bytes))
-      override private[xkafka] def pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]] = Some(read)
+      override private[xkafka] val pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]] = Some(read)
 
   def utf8[F[_]: ApplicativeThrow]: Deserializer[F, String] = bytes[F].map(value => Bytes.read(value)(new String(_, _, _, StandardCharsets.UTF_8)))
 
