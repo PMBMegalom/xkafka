@@ -22,10 +22,13 @@
 package xkafka
 package streams
 
+import scala.concurrent.duration.*
+
 import cats.Show
 import cats.arrow.FunctionK
 import cats.effect.{IO, Ref}
 import cats.effect.std.Console
+import cats.syntax.all.*
 import fs2.Chunk
 import munit.CatsEffectSuite
 import xkafka.internal.streams.{Task, TaskInput, TaskOutput, TaskState}
@@ -59,6 +62,102 @@ final class RecordStepsSuite extends CatsEffectSuite:
       )
 
   private def to(stream: KStream.Of[IO, String, String, KeyState.AsRead]) = stream.to(Named("write"), out, text, text)
+
+  /** `serde` serializing through an effect of its own, which a task cannot write a record in one step with. */
+  private def effectful[A](serde: Serde[IO, A]) = Serde(Serializer.instance[IO, A](serde.serializer.serialize), serde.deserializer)
+
+  test("a task writes the same records to the same repartition, changelog and output topics whether its serializers have an effect or not"):
+    def counting(keys: Serde[IO, String], counts: Serde[IO, Long]) =
+      read.selectKey(Named("k"))((key, _) => key).groupByKey(Repartition("r"), keys, keys).count(Named("c"), Store("counts")).toStream(Named("t"))
+        .to(Named("write"), out, keys, counts)
+    def outputs(pipeline: Pipeline[IO], subtopology: Int, inputs: List[TaskInput]) =
+      Task.inMemory[IO]("app", Topology.of(pipeline).orFail.subtopologies(subtopology), 0).flatMap: task =>
+        inputs.foldLeft(IO.pure((TaskState.empty, Vector.empty[TaskOutput]))): (done, next) =>
+          done.flatMap((state, so) => task.process(state, next, 0L).map(after => (after._1, so ++ after._2)))
+        .map(_._2.map(o =>
+          (o.topic.value, o.partition, o.key.map(_.toList), o.value.map(_.toList), o.timestamp, o.headers, o.partitionBy.map(_.toList))
+        ))
+    def both(keys: Serde[IO, String], counts: Serde[IO, Long]) =
+      val reads = List(input("a", "x"), input("b", "y"), input("a", "z"))
+      for
+        repartitioned <- outputs(counting(keys, counts), 0, reads)
+        counted       <- outputs(counting(keys, counts), 1, reads.map(_.copy(topic = "app-r-repartition")))
+      yield (repartitioned, counted)
+    for
+      pure   <- both(text, Serde.long[IO])
+      effect <- both(effectful(text), effectful(Serde.long[IO]))
+    yield
+      assertEquals(effect, pure)
+      assertEquals(pure._1.map(_._1).distinct, Vector("app-r-repartition"))
+      assertEquals(pure._2.map(_._1).distinct.sorted, Vector("app-counts-changelog", "out"))
+      val counts = pure._2.filter(_._1 == "out").map(_._4.map(bytes => java.nio.ByteBuffer.wrap(bytes.toArray).getLong))
+      assertEquals(counts, Vector(Some(1L), Some(1L), Some(2L)))
+
+  test(
+    "an aggregation skips a record whose key its serializer writes as none, as Java skips a null key, whether the serializer has an effect or not"
+  ):
+    def counting(keys: Serde[IO, Option[String]]): Pipeline[IO] =
+      KStream(Named("read"), in, keys, text).groupByKey(keys, text).count(Named("c"), Store("counts")).toStream(Named("t"))
+        .to(Named("write"), out, keys, Serde.long[IO])
+    val keyless = TaskInput(None, Some(Chunk.array("y".getBytes)), 1000L, traced, "in", 3, 8L)
+    for
+      pure   <- written(counting(text.option), input("a", "x"), keyless, input("a", "z"))
+      effect <- written(counting(effectful(text.option)), input("a", "x"), keyless, input("a", "z"))
+    yield
+      assertEquals(pure.map(_._1), Vector("a", "a"))
+      assertEquals(effect, pure)
+
+  test(
+    "a windowed aggregation writes the same windows and changelog whether its serdes have an effect or not, and skips a record whose key is written as none"
+  ):
+    def counting(keys: Serde[IO, Option[String]], counts: Serde[IO, Long]): Pipeline[IO] =
+      KStream(Named("read"), in, keys, text).groupByKey(keys, text).windowedBy(TimeWindows.hopping(2.seconds, 1.second, grace = 1.second))
+        .aggregate(Named("c"), Store("counts"), counts)(0L)((_, _, count) => count + 1).toStream(Named("t"))
+        .to(Named("write"), out, Windowed.timeSerde(keys, 2.seconds), counts)
+    val keyless = TaskInput(None, Some(Chunk.array("y".getBytes)), 1500L, traced, "in", 3, 8L)
+    val reads = List(input("a", "x", 1000L), keyless, input("a", "x", 2500L), input("b", "x", 1200L), input("a", "x", 9000L), input("a", "x", 1000L))
+    def outputs(pipeline: Pipeline[IO]) =
+      Task.inMemory[IO]("app", Topology.of(pipeline).orFail.subtopologies.head, 0).flatMap: task =>
+        reads.foldLeft(IO.pure((TaskState.empty, Vector.empty[TaskOutput]))): (done, next) =>
+          done.flatMap((state, so) => task.process(state, next, 0L).map(after => (after._1, so ++ after._2)))
+        .map(_._2.map(o => (o.topic.value, o.partition, o.key.map(_.toList), o.value.map(_.toList), o.timestamp, o.headers)))
+    for
+      pure   <- outputs(counting(text.option, Serde.long[IO]))
+      keys   <- outputs(counting(effectful(text.option), Serde.long[IO]))
+      counts <- outputs(counting(text.option, effectful(Serde.long[IO])))
+    yield
+      assertEquals(keys, pure)
+      assertEquals(counts, pure)
+      val counted = pure.filter(_._1 == "out").map(o => (o._5, o._4.map(bytes => java.nio.ByteBuffer.wrap(bytes.toArray).getLong)))
+      assertEquals(
+        counted,
+        Vector(
+          (1000L, Some(1L)),
+          (1000L, Some(1L)),
+          (2500L, Some(2L)),
+          (2500L, Some(1L)),
+          (1200L, Some(1L)),
+          (1200L, Some(1L)),
+          (9000L, Some(1L)),
+          (9000L, Some(1L))
+        )
+      )
+      assertEquals(pure.map(_._1).distinct.sorted, Vector("app-counts-changelog", "out"))
+
+  test("a filter or map that throws fails processing the record, which does not throw itself"):
+    def throwing(name: String): Pipeline[IO] =
+      val failing = (_: Any) => throw new IllegalStateException(name)
+      to(
+        name match
+          case "filter" => read.filter(Named("f"))((_, value) => failing(value))
+          case _        => read.mapValues(Named("m"))(value => failing(value))
+      )
+    List("filter", "map").traverse_ { name =>
+      Task.inMemory[IO]("app", Topology.of(throwing(name)).orFail.subtopologies.head, 0).flatMap: task =>
+        IO(task.process(TaskState.empty, input("a", "x"), 0L)).attempt.flatMap: made =>
+          assert(made.isRight, s"$name: $made")
+          made.toOption.get.attempt.map(processed => assertEquals(processed.void.left.map(_.getMessage), Left(name)))
+    }
 
   test("filterRecord decides by the record's headers, time and origin, and leaves what it keeps as it is"):
     val byHeader = to(read.filterRecord(Named("f"))(_.headers.get[String]("trace").contains(Right("t1"))))

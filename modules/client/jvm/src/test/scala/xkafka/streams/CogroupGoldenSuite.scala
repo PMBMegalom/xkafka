@@ -337,7 +337,8 @@ final class CogroupGoldenSuite extends CatsEffectSuite:
           .aggregate(javaStart, JavaNamed.as("co"), kept).toStream(JavaNamed.as("changes"))
           .to("out", Produced.`with`(javaWindowed, s).withName("write")),
       List("out", changelog),
-      lateness
+      // Another record of the slow group in the window just expired, which reads it as absent, before anything moves the clock on.
+      lateness.patch(4, List(Input("b", "k", Some("9"), 3500L)), 0)
     )
 
   test("hopping windows fold both groups as Java's do"):

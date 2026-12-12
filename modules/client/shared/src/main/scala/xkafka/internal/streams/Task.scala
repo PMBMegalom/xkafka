@@ -365,7 +365,7 @@ private[xkafka] final class Task[F[_]](
     */
   def flush(state: TaskState): F[(TaskState, Vector[TaskOutput])] =
     subtopology.buffers.toList.sorted.flatTraverse: store =>
-      topicNamed(s"$application-$store-changelog").flatMap: changelog =>
+      changelogOf(store).flatMap: changelog =>
         state.dirty.getOrElse(store, Dirty.empty).ordered.toList.traverse: key =>
           storedAt(state, store, key).map:
             case Some(held) => TaskOutput(changelog, Some(partition), Some(key), Some(held.value), Task.NoTimestamp, Held.Version)
@@ -385,7 +385,7 @@ private[xkafka] final class Task[F[_]](
       yield Travelling(k, v, input.timestamp, input.headers)
     origin match
       case Origin.Input(_, topics, key, value)                 => from(F.pure(topics.find(_.value == input.topic).getOrElse(topics.head)), key, value)
-      case Origin.Repartitioned(repartition, key, value, _, _) => from(topicNamed(s"$application-${repartition.value}-repartition"), key, value)
+      case Origin.Repartitioned(repartition, key, value, _, _) => from(repartitionOf(repartition.value), key, value)
       case Origin.Exchanged(_, _)                              => F.pure(Travelling(input.key, input.value, input.timestamp, input.headers))
 
   /** `record` through `consumer` and all that reads what it gives, each record a step gives going all the way through before the next, as Java
@@ -393,11 +393,14 @@ private[xkafka] final class Task[F[_]](
     */
   private def pushed[K, V](consumer: Consumer[F, K, V], record: Travelling[K, V], state: TaskState, now: Long): F[(TaskState, Vector[TaskOutput])] =
     consumer.expanded match
-      case Consumer.Then(named, last, next) => step(last, record, state, now, next.requests, node = named.value).flatMap: (after, records, written) =>
-          allPushed(next, records, after, written, now)
-      case Consumer.Output(_, topic, key, value, partitioner) => written(F.pure(topic), key, value, false, record, partitioner).map((state, _))
+      case Consumer.Then(named, last, next) => passed(last, record, state) match
+          case Some(records) => allPushed(next, records, state, Vector.empty, now)
+          case None          => step(last, record, state, now, next.requests, node = named.value).flatMap: (after, records, written) =>
+              allPushed(next, records, after, written, now)
+      case Consumer.Output(_, topic, key, value, partitioner) => writtenNow(topic, key, value, record, partitioner)
+          .fold(written(F.pure(topic), key, value, false, record, partitioner).map((state, _)))(out => F.pure((state, out)))
       case Consumer.Repartitioning(repartition, key, value, _, _, _, aggregate, _, partitioner, _) =>
-        written(topicNamed(s"$application-${repartition.value}-repartition"), key, value, true, record, partitioner)
+        written(repartitionOf(repartition.value), key, value, true, record, partitioner)
           // Java drops a value that is null before a grouped table's repartition topic, which here is a change its serializer writes as none.
           .map(out => (state, if aggregate.isDefined then out.filter(_.value.isDefined) else out))
       case Consumer.Beside(_, _, next)  => pushed(next, record, state, now)
@@ -436,8 +439,10 @@ private[xkafka] final class Task[F[_]](
       written: Vector[TaskOutput],
       now: Long
   ): F[(TaskState, Vector[TaskOutput])] =
-    records.foldLeftM((state, written)):
-      case ((current, out), record) => pushed(consumer, record, current, now).map((after, more) => (after, out ++ more))
+    if records.sizeIs == 1 && written.isEmpty then pushed(consumer, records.head, state, now)
+    else
+      records.foldLeftM((state, written)):
+        case ((current, out), record) => pushed(consumer, record, current, now).map((after, more) => (after, out ++ more))
 
   /** What a table join's processor made of a change, going on as the result's new value, its old one and its time, keyed and with the headers of the
     * change, or not at all; as Java's merger does, kept in the join's store where it has one, and passed on.
@@ -456,7 +461,7 @@ private[xkafka] final class Task[F[_]](
         val result = Travelling[K, Option[R]](key, value, timestamp, headers, old.map(Some(_)))
         join.store match
           case None                        => pushed(join.next, result, state, now)
-          case Some((named, keys, values)) => topicNamed(s"$application-${named.value}-changelog").flatMap: changelog =>
+          case Some((named, keys, values)) => changelogOf(named.value).flatMap: changelog =>
               (keys.serializer.serialize(changelog, Headers.empty, key), value.flatTraverse(values.serializer.serialize(changelog, Headers.empty, _)))
                 .tupled.flatMap:
                   case (None, _)              => pushed(join.next, result, state, now)
@@ -556,7 +561,7 @@ private[xkafka] final class Task[F[_]](
     record.value.flatMap(Subscription.decoded).liftTo[F](unreadable).flatMap: subscription =>
       val deleting = subscription.instruction == DeleteAndPropagate || subscription.instruction == DeleteNoPropagate
       (
-        topicNamed(s"$application-$store-changelog"),
+        changelogOf(store),
         topicNamed(s"$application-${join.subscriptions}"),
         topicNamed(s"$application-${join.subscriptions}-fk"),
         topicNamed(s"$application-${join.responses}")
@@ -650,7 +655,7 @@ private[xkafka] final class Task[F[_]](
     // Kept in no store, the result knows no value it replaces, so it goes with none, not with one saying there was nothing before.
     join.store match
       case None                  => pushed(join.next, Travelling[K, Option[R]](key, made, record.timestamp, record.headers, None), state, now)
-      case Some((named, values)) => topicNamed(s"$application-${named.value}-changelog").flatMap: changelog =>
+      case Some((named, values)) => changelogOf(named.value).flatMap: changelog =>
           // Kept under its key as written for the store's changelog, as every store's keys are, and as the store's readers ask for it.
           for
             at      <- join.keys.serializer.serialize(changelog, Headers.empty, key)
@@ -754,41 +759,38 @@ private[xkafka] final class Task[F[_]](
     val streamTime                 = shared.flatMap(ticked.joinTimes.get).fold(WindowStore.NoTime)(_.streamTime)
     def result(value: R, at: Long) = Travelling(record.key, value, at, record.headers)
     def alone                      = side.alone(record.value).map(result(_, timestamp)).toVector
-    (
-      topicNamed(s"$application-${side.own}-changelog"),
-      topicNamed(s"$application-${side.other}-changelog"),
-      shared.traverse(name => topicNamed(s"$application-$name-changelog").map(name -> _))
-    ).tupled.flatMap: (own, other, sharing) =>
-      join.key.serializer.serialize(own, record.headers, record.key).flatMap:
-        case None        => F.pure((ticked, if side.outer then alone else Vector.empty, Vector.empty))
-        case Some(bytes) =>
-          val from    = math.max(0L, timestamp - side.before)
-          val to      = math.max(0L, timestamp + side.after)
-          val emitted =
-            sharing match
-              case Some((name, log)) if timestamp == streamTime => nonJoined(join, name, log, side.after, record.headers, timestamp, ticked, now)
-              case _                                            => F.pure((ticked, Vector.empty[Travelling[K, R]], Vector.empty[TaskOutput]))
-          emitted.flatMap: (afterEmitting, sent, flushed) =>
-            joinedOthers(afterEmitting, side.other, bytes, from, to)
-              .flatMap(_.traverse((at, held) => side.others.deserializer.deserialize(other, Headers.empty, Some(held.value)).map(at -> _))).flatMap:
-                matches =>
-                  val unheld =
-                    sharing.fold(F.pure((afterEmitting, Vector.empty[TaskOutput]))): (name, log) =>
-                      matches.foldLeftM((afterEmitting, Vector.empty[TaskOutput])):
-                        case ((current, logged), (at, _)) => unhold(current, name, log, SharedJoinStore.key(at, !side.left, bytes), timestamp).map:
-                            case Some((after, tombstone)) => (after, logged :+ tombstone)
-                            case None                     => (current, logged)
-                  unheld.flatMap: (afterMatching, unlogged) =>
-                    val joined = matches.map((at, value) => result(side.both(record.value, value), math.max(timestamp, at)))
-                    val unmatched: F[(TaskState, Vector[Travelling[K, R]], Vector[TaskOutput])] =
-                      if !side.outer || matches.nonEmpty then F.pure((afterMatching, Vector.empty, Vector.empty))
-                      else
-                        sharing match
-                          case Some((name, log)) if to >= streamTime => hold(afterMatching, name, log, side, bytes, record)
-                          case _                                     => F.pure((afterMatching, alone, Vector.empty))
-                    unmatched.flatMap: (afterHolding, lone, holdLog) =>
-                      windowJoinPut(afterHolding, side, own, retention, bytes, record).map: (after, put) =>
-                        (after, sent ++ joined ++ lone, flushed ++ unlogged ++ holdLog :+ put)
+    (changelogOf(side.own), changelogOf(side.other), shared.traverse(name => changelogOf(name).map(name -> _))).tupled.flatMap:
+      (own, other, sharing) =>
+        join.key.serializer.serialize(own, record.headers, record.key).flatMap:
+          case None        => F.pure((ticked, if side.outer then alone else Vector.empty, Vector.empty))
+          case Some(bytes) =>
+            val from    = math.max(0L, timestamp - side.before)
+            val to      = math.max(0L, timestamp + side.after)
+            val emitted =
+              sharing match
+                case Some((name, log)) if timestamp == streamTime => nonJoined(join, name, log, side.after, record.headers, timestamp, ticked, now)
+                case _                                            => F.pure((ticked, Vector.empty[Travelling[K, R]], Vector.empty[TaskOutput]))
+            emitted.flatMap: (afterEmitting, sent, flushed) =>
+              joinedOthers(afterEmitting, side.other, bytes, from, to)
+                .flatMap(_.traverse((at, held) => side.others.deserializer.deserialize(other, Headers.empty, Some(held.value)).map(at -> _))).flatMap:
+                  matches =>
+                    val unheld =
+                      sharing.fold(F.pure((afterEmitting, Vector.empty[TaskOutput]))): (name, log) =>
+                        matches.foldLeftM((afterEmitting, Vector.empty[TaskOutput])):
+                          case ((current, logged), (at, _)) => unhold(current, name, log, SharedJoinStore.key(at, !side.left, bytes), timestamp).map:
+                              case Some((after, tombstone)) => (after, logged :+ tombstone)
+                              case None                     => (current, logged)
+                    unheld.flatMap: (afterMatching, unlogged) =>
+                      val joined = matches.map((at, value) => result(side.both(record.value, value), math.max(timestamp, at)))
+                      val unmatched: F[(TaskState, Vector[Travelling[K, R]], Vector[TaskOutput])] =
+                        if !side.outer || matches.nonEmpty then F.pure((afterMatching, Vector.empty, Vector.empty))
+                        else
+                          sharing match
+                            case Some((name, log)) if to >= streamTime => hold(afterMatching, name, log, side, bytes, record)
+                            case _                                     => F.pure((afterMatching, alone, Vector.empty))
+                      unmatched.flatMap: (afterHolding, lone, holdLog) =>
+                        windowJoinPut(afterHolding, side, own, retention, bytes, record).map: (after, put) =>
+                          (after, sent ++ joined ++ lone, flushed ++ unlogged ++ holdLog :+ put)
 
   /** The records of the key written as `bytes` in a join's window store `store` from time `from` to `to`, earliest first and then in the order they
     * were put, as Java's window store fetches them; the store holds none its clock has expired, since it drops them as the clock moves and once
@@ -937,6 +939,23 @@ private[xkafka] final class Task[F[_]](
   private def lookup[K, V](view: Option[TableView[F, K, V]], key: K, state: TaskState): F[Option[(V, Long)]] =
     view.flatTraverse(valueOf(_, key, state))
 
+  /** What `step` gives for `record` where it needs no effect to give it, as filters and maps do; none for any other step. */
+  private def passed[K, V, K2, V2](step: Step[F, K, V, K2, V2], record: Travelling[K, V], state: TaskState): Option[Vector[Travelling[K2, V2]]] =
+    step match
+      case Step.Filter(keep) => Some(if keep(record.key, record.value) then Vector(record) else Vector.empty)
+      case Step.Map(change)  =>
+        val (k, v) = change(record.key, record.value)
+        Some(Vector(Travelling(k, v, record.timestamp, record.headers)))
+      case Step.MapValues(change)     => Some(Vector(record.copy(value = change(record.value), old = None)))
+      case Step.FlatMapValues(change) => Some(change(record.value).iterator.map(value => record.copy(value = value, old = None)).toVector)
+      case Step.FlatMap(change) => Some(change(record.key, record.value).toVector.map((k, v) => Travelling(k, v, record.timestamp, record.headers)))
+      case Step.RecordFilter(keep)    => Some(if keep(asRead(record, state)) then Vector(record) else Vector.empty)
+      case Step.RecordMap(change, _)  => Some(change(asRead(record, state)).iterator.map(travelling).toVector)
+      case Step.ToStream()            => Some(Vector(record))
+      case Step.TableGroupBy(grouped) =>
+        Some(grouped(record.key, record.value, record.old).map((k, v) => Travelling(k, v, record.timestamp, record.headers)))
+      case _ => None
+
   private def step[K, V, K2, V2](
       step: Step[F, K, V, K2, V2],
       record: Travelling[K, V],
@@ -948,25 +967,18 @@ private[xkafka] final class Task[F[_]](
   ): F[(TaskState, Vector[Travelling[K2, V2]], Vector[TaskOutput])] =
     def passing(records: Vector[Travelling[K2, V2]]) = F.pure((state, records, Vector.empty[TaskOutput]))
     step match
-      case Step.Filter(keep) => passing(if keep(record.key, record.value) then Vector(record) else Vector.empty)
-      case Step.Map(change)  =>
-        val (k, v) = change(record.key, record.value)
-        passing(Vector(Travelling(k, v, record.timestamp, record.headers)))
-      case Step.MapValues(change)     => passing(Vector(record.copy(value = change(record.value), old = None)))
-      case Step.FlatMapValues(change) => passing(change(record.value).iterator.map(value => record.copy(value = value, old = None)).toVector)
-      case Step.FlatMap(change)       =>
-        passing(change(record.key, record.value).toVector.map((k, v) => Travelling(k, v, record.timestamp, record.headers)))
+      // `passed` gives what these give, and `pushed` asks it first.
+      case pure @ (Step.Filter(_) | Step.Map(_) | Step.MapValues(_) | Step.FlatMapValues(_) | Step.FlatMap(_) | Step.RecordFilter(_) | Step
+            .RecordMap(_, _) | Step.ToStream() | Step.TableGroupBy(_)) => passed(pure, record, state)
+          .fold(F.raiseError(new IllegalStateException(s"no records passed by $pure")))(passing)
       case Step.Peek(effect)          => effect(record.key, record.value) *> passing(Vector(record))
       case Step.EvalMapValues(change) => change(record.value).flatMap(v => passing(Vector(record.copy(value = v, old = None))))
       case Step.EvalFilter(keep)      => keep(record.key, record.value).flatMap(kept => passing(if kept then Vector(record) else Vector.empty))
       case Step.EvalMap(change)       => change(record.key, record.value)
           .flatMap((k, v) => passing(Vector(Travelling(k, v, record.timestamp, record.headers))))
-      case Step.RecordFilter(keep)     => passing(if keep(asRead(record, state)) then Vector(record) else Vector.empty)
       case Step.RecordPeek(effect)     => effect(asRead(record, state)) *> passing(Vector(record))
       case Step.EvalRecordFilter(keep) => keep(asRead(record, state)).flatMap(kept => passing(if kept then Vector(record) else Vector.empty))
-      case Step.RecordMap(change, _)   => passing(change(asRead(record, state)).iterator.map(travelling).toVector)
       case Step.EvalRecordMap(change, result, _) => change(asRead(record, state)).flatMap(made => passing(Vector(travelling(result(made)))))
-      case Step.ToStream()                       => passing(Vector(record))
       case folding @ Step.WindowedAggregate(_, _, _, _, _, _, _, _, _)   => windowed(folding, record, state, now, clock)
       case folding @ Step.SlidingAggregate(_, _, _, _, _, _, _, _, _)    => sliding(folding, record, state, now, clock)
       case folding @ Step.SessionAggregate(_, _, _, _, _, _, _, _, _, _) => session(folding, record, state, now, clock)
@@ -977,34 +989,33 @@ private[xkafka] final class Task[F[_]](
       case joining @ Step.GlobalJoin(_, _, _)                            => globallyJoined(joining, record, state)
       case filtering @ Step.TableFilter(_, _, _, _)                      => tableFiltered(filtering, record, state)
       case mapping @ Step.TableMapValues(_, _, _, _)                     => tableMapped(mapping, record, state, asked)
-      case Step.ToTable(lift, store, key, value)                         => topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
+      case Step.ToTable(lift, store, key, value)                         => changelogOf(store.value).flatMap: changelog =>
           key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
             // Java skips a record whose key is null, which here is a key its serializer writes as none.
             case None        => F.pure((state, Vector.empty, Vector.empty))
             case Some(bytes) => tableKept(store, value, changelog, record.key, bytes, lift(record.value), record.timestamp, record.headers, state)
-      case Step.TableSource(store, key, value) => topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
+      case Step.TableSource(store, key, value) => changelogOf(store.value).flatMap: changelog =>
           record.key.flatTraverse(k => key.serializer.serialize(changelog, Headers.empty, k).map(_.map(k -> _))).flatMap:
             // Java skips a record whose key is null: one read without a key, or one its serializer writes as none.
             case None             => F.pure((state, Vector.empty, Vector.empty))
             case Some((k, bytes)) => tableKept(store, value, changelog, k, bytes, record.value, record.timestamp, record.headers, state)
-      case Step.Aggregate(store, key, value, initial, start, add) => topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
-          key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
-            // Java skips a record whose key is null, which here is a key its serializer writes as none.
-            case None        => F.pure((state, Vector.empty, Vector.empty))
-            case Some(bytes) => storedAt(state, store.value, bytes).flatMap: held =>
-                val updated =
-                  held match
-                    case None      => F.pure((start(record.key, record.value), record.timestamp, initial))
-                    case Some(old) => value.deserializer.deserialize(changelog, Headers.empty, Some(old.value)).map: previous =>
-                        (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
-                updated.flatMap: (aggregate, timestamp, replaced) =>
-                  value.serializer.serialize(changelog, Headers.empty, aggregate).map: written =>
-                    val after  = state.written(store.value, bytes, written.map(Stored(_, timestamp)))
-                    val logged = TaskOutput(changelog, Some(partition), Some(bytes), written, timestamp, Headers.empty)
+      case Step.Aggregate(store, key, value, initial, start, add) => pureAggregate(store.value, key, value) match
+          case Some((changelog, keyOf, valueOf, readValue)) => keyOf(changelog, Headers.empty, record.key) match
+              // Java skips a record whose key is null, which here is a key its serializer writes as none.
+              case None        => F.pure((state, Vector.empty, Vector.empty))
+              case Some(bytes) => storedAt(state, store.value, bytes).flatMap: held =>
+                  val updated =
+                    held match
+                      case None      => Right((start(record.key, record.value), record.timestamp, initial))
+                      case Some(old) => readValue(changelog, Headers.empty, Some(old.value)).map: previous =>
+                          (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
+                  updated.liftTo[F].map: (aggregate, timestamp, replaced) =>
+                    val written = valueOf(changelog, Headers.empty, aggregate)
+                    val after   = state.written(store.value, bytes, written.map(Stored(_, timestamp)))
+                    val logged  = TaskOutput(changelog, Some(partition), Some(bytes), written, timestamp, Headers.empty)
                     (after, Vector(Travelling(record.key, aggregate, timestamp, record.headers, replaced)), Vector(logged))
-      case Step.TableGroupBy(grouped) =>
-        passing(grouped(record.key, record.value, record.old).map((k, v) => Travelling(k, v, record.timestamp, record.headers)))
-      case Step.TableAggregate(store, key, value, start, add, subtract) => topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
+          case None => aggregated(store, key, value, initial, start, add, record, state)
+      case Step.TableAggregate(store, key, value, start, add, subtract) => changelogOf(store.value).flatMap: changelog =>
           key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
             case None        => F.pure((state, Vector.empty, Vector.empty))
             case Some(bytes) => storedAt(state, store.value, bytes).flatMap: held =>
@@ -1046,7 +1057,7 @@ private[xkafka] final class Task[F[_]](
       dropEmpty: Boolean
   ): F[Option[(TaskState, Option[V], TaskOutput)]] =
     val (store, keys, value) = kept
-    topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
+    changelogOf(store.value).flatMap: changelog =>
       bufferKey(keys).serializer.serialize(changelog, Headers.empty, key).flatMap:
         case None        => F.pure(None)
         case Some(bytes) => storedAt(state, store.value, bytes)
@@ -1091,7 +1102,7 @@ private[xkafka] final class Task[F[_]](
 
   /** `store` as a processor reads and writes it, through `working`, each write at `timestamp`. */
   private def accessTo(store: String, timestamp: Long, working: Ref[F, (TaskState, Vector[TaskOutput])]): F[StoreAccess[F]] =
-    topicNamed(s"$application-$store-changelog").map: changelog =>
+    changelogOf(store).map: changelog =>
       new StoreAccess[F]:
         val topic: Topic = changelog
 
@@ -1241,18 +1252,28 @@ private[xkafka] final class Task[F[_]](
       start: Long,
       written: Option[Chunk[Byte]],
       timestamp: Long
-  ): F[(TaskState, TaskOutput)] =
-    clockOf(state, store).flatMap: clock =>
+  ): F[(TaskState, TaskOutput)] = windowPutThen(state, store, retention, changelog, bytes, start, written, timestamp)((after, log) => (after, log))
+
+  /** What `made` makes of `windowPut`'s state and changelog record, in the same step where the task holds the store's clock and it does not move. */
+  private def windowPutThen[R](
+      state: TaskState,
+      store: String,
+      retention: Long,
+      changelog: Topic,
+      bytes: Chunk[Byte],
+      start: Long,
+      written: Option[Chunk[Byte]],
+      timestamp: Long
+  )(made: (TaskState, TaskOutput) => R): F[R] =
+    def put(clock: Long): F[R] =
       val windowed = WindowStore.key(bytes, start)
       val ticked   = math.max(clock, start)
-      val kept   = if WindowStore.expired(start, ticked, retention) then state else state.written(store, windowed, written.map(Stored(_, timestamp)))
-      val pruned = if ticked > clock then swept(kept, store, ticked - retention) else F.pure(kept)
-      pruned.map(after =>
-        (
-          after.copy(clocks = after.clocks.updated(store, ticked)),
-          TaskOutput(changelog, Some(partition), Some(windowed), written, timestamp, Headers.empty)
-        )
-      )
+      val kept = if WindowStore.expired(start, ticked, retention) then state else state.written(store, windowed, written.map(Stored(_, timestamp)))
+      val log  = TaskOutput(changelog, Some(partition), Some(windowed), written, timestamp, Headers.empty)
+      def timed(after: TaskState) =
+        if after.clocks.get(store).contains(ticked) then after else after.copy(clocks = after.clocks.updated(store, ticked))
+      if ticked > clock then swept(kept, store, ticked - retention).map(after => made(timed(after), log)) else F.pure(made(timed(kept), log))
+    state.clocks.get(store).fold(clockOf(state, store).flatMap(put))(put)
 
   /** The windows `step` updates for `record`, as Java's windowed aggregation does: each window the record falls in that has not closed, by the step's
     * stream time less its grace, is folded from its value, or started where the store has none, then kept unless expired by the store's clock, and
@@ -1267,8 +1288,35 @@ private[xkafka] final class Task[F[_]](
       clock: Option[Int]
   ): F[Windowing[K, A]] =
     import step.{add, emitOnClose, key, retention, store, value, windows}
-    topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
-      key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
+    val pure = pureAggregate(store.value, key, value)
+    // The window's aggregate, its time, the one it replaces and how it is written, folded around the store read alone where no serde has an effect.
+    def folded(current: TaskState, changelog: Topic, held: Chunk[Byte]): F[(A, Long, Option[A], Option[Chunk[Byte]])] =
+      pure match
+        case Some((_, _, valueOf, readValue)) => storedAt(current, store.value, held).flatMap: stored =>
+            val updated =
+              stored match
+                case None      => Right((step.start(record.key, record.value), record.timestamp, step.initial))
+                case Some(old) => readValue(changelog, Headers.empty, Some(old.value)).map: previous =>
+                    (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
+            updated.map((aggregate, timestamp, replaced) => (aggregate, timestamp, replaced, valueOf(changelog, Headers.empty, aggregate))).liftTo[F]
+        case None => storedAt(current, store.value, held).flatMap:
+            case None      => F.pure((step.start(record.key, record.value), record.timestamp, step.initial))
+            case Some(old) => value.deserializer.deserialize(changelog, Headers.empty, Some(old.value)).map: previous =>
+                (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
+          .flatMap((aggregate, timestamp, replaced) =>
+            value.serializer.serialize(changelog, Headers.empty, aggregate).map(written => (aggregate, timestamp, replaced, written))
+          )
+    // The window folded and put, passing on its result after what is passed on already.
+    def put(
+        changelog: Topic,
+        bytes: Chunk[Byte],
+        window: Window
+    )(current: TaskState, forwarded: Vector[Travelling[Windowed[K], A]], logged: Vector[TaskOutput]): F[Windowing[K, A]] =
+      folded(current, changelog, WindowStore.key(bytes, window.start)).flatMap: (aggregate, timestamp, replaced, written) =>
+        windowPutThen(current, store.value, retention, changelog, bytes, window.start, written, timestamp): (after, log) =>
+          (after, forwarded :+ Travelling(Windowed(record.key, window), aggregate, timestamp, record.headers, replaced), logged :+ log)
+    def keyed(changelog: Topic, written: Option[Chunk[Byte]]): F[Windowing[K, A]] =
+      written match
         case None        => F.pure((state, Vector.empty, Vector.empty))
         case Some(bytes) =>
           val timer      = Task.timer(store, clock)
@@ -1277,17 +1325,11 @@ private[xkafka] final class Task[F[_]](
           val closeTime  = streamTime - windows.graceMillis
           val open       = windows.windowsFor(record.timestamp).filter(_.end > closeTime)
           val updated    =
-            open.foldLeftM((timed, Vector.empty[Travelling[Windowed[K], A]], Vector.empty[TaskOutput])):
-              case ((current, forwarded, logged), window) =>
-                val folded =
-                  storedAt(current, store.value, WindowStore.key(bytes, window.start)).flatMap:
-                    case None      => F.pure((step.start(record.key, record.value), record.timestamp, step.initial))
-                    case Some(old) => value.deserializer.deserialize(changelog, Headers.empty, Some(old.value)).map: previous =>
-                        (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
-                folded.flatMap: (aggregate, timestamp, replaced) =>
-                  value.serializer.serialize(changelog, Headers.empty, aggregate).flatMap: written =>
-                    windowPut(current, store.value, retention, changelog, bytes, window.start, written, timestamp).map: (after, log) =>
-                      (after, forwarded :+ Travelling(Windowed(record.key, window), aggregate, timestamp, record.headers, replaced), logged :+ log)
+            open match
+              // A tumbling window's record falls in one window.
+              case window :: Nil => put(changelog, bytes, window)(timed, Vector.empty, Vector.empty)
+              case _             => open.foldLeftM((timed, Vector.empty[Travelling[Windowed[K], A]], Vector.empty[TaskOutput])):
+                  case ((current, forwarded, logged), window) => put(changelog, bytes, window)(current, forwarded, logged)
           if !emitOnClose then updated
           else
             val size = windows.sizeMillis
@@ -1300,6 +1342,10 @@ private[xkafka] final class Task[F[_]](
               Option.when(upper >= 0 && moved)((lower, upper))
             updated.flatMap: (after, _, logged) =>
               closed(store.value, key, value, after, closeTime, size, range, record, changelog, now).map((emitted, state) => (state, emitted, logged))
+    (changelogTopics.get(store.value), key.serializer.pureSerialize).tupled match
+      case Some((changelog, keyOf)) => keyed(changelog, keyOf(changelog, Headers.empty, record.key))
+      case None                     => changelogOf(store.value)
+          .flatMap(changelog => key.serializer.serialize(changelog, Headers.empty, record.key).flatMap(keyed(changelog, _)))
 
   /** The sliding windows `step` updates or makes for `record`, as Java's sliding window aggregation does (`KStreamSlidingWindowAggregate`, over a
     * store it can read backwards): a record past its window's grace is dropped; one in the first time difference after 0 goes in the window from 0
@@ -1317,7 +1363,7 @@ private[xkafka] final class Task[F[_]](
     import step.{add, emitOnClose, key, retention, store, value, windows}
     val difference = windows.differenceMillis
     val timestamp  = record.timestamp
-    topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
+    changelogOf(store.value).flatMap: changelog =>
       key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
         case None        => F.pure((state, Vector.empty, Vector.empty))
         case Some(bytes) =>
@@ -1409,7 +1455,7 @@ private[xkafka] final class Task[F[_]](
     import step.{add, emitOnClose, initial, key, merge, retention, store, value, windows}
     val gap       = windows.gapMillis
     val timestamp = record.timestamp
-    topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
+    changelogOf(store.value).flatMap: changelog =>
       key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
         case None        => F.pure((state, Vector.empty, Vector.empty))
         case Some(bytes) =>
@@ -1519,7 +1565,7 @@ private[xkafka] final class Task[F[_]](
         case Release.WindowCloses(end) => (end(record.key), subtopology.closes.getOrElse(suppressed.name, 0L), true)
         case Release.TimeLimit(waited) => (record.timestamp, waited, false)
     def unreadable = new IllegalStateException(s"the suppression '${suppressed.name}' buffer holds a change it cannot read")
-    topicNamed(s"$application-$store-changelog").flatMap: changelog =>
+    changelogOf(store).flatMap: changelog =>
       (
         keys.serializer.serialize(changelog, record.headers, record.key),
         record.old.flatTraverse(values.serializer.serialize(changelog, record.headers, _)),
@@ -1723,13 +1769,13 @@ private[xkafka] final class Task[F[_]](
     */
   private def valueOf[K, V](view: TableView[F, K, V], key: K, state: TaskState): F[Option[(V, Long)]] =
     view match
-      case TableView.Stored(store, keys, values) => topicNamed(s"$application-${store.value}-changelog").flatMap: changelog =>
+      case TableView.Stored(store, keys, values) => changelogOf(store.value).flatMap: changelog =>
           keys.serializer.serialize(changelog, Headers.empty, key).flatMap:
             _.flatTraverse(storedAt(state, store.value, _))
               .flatMap(_.traverse(held => values.deserializer.deserialize(changelog, Headers.empty, Some(held.value)).map(_ -> held.timestamp)))
       case TableView.Held(buffer, parent) =>
         def unreadable = new IllegalStateException(s"the suppression buffer '$buffer' holds a change it cannot read")
-        topicNamed(s"$application-$buffer-changelog").flatMap: changelog =>
+        changelogOf(buffer).flatMap: changelog =>
           parent.keys.serializer.serialize(changelog, Headers.empty, key).flatMap: bytes =>
             bytes.flatTraverse(storedAt(state, buffer, _)).flatMap:
               case None         => valueOf(parent, key, state)
@@ -1745,7 +1791,7 @@ private[xkafka] final class Task[F[_]](
     */
   private def windowedValueOf[K, V](view: TableView.WindowedStored[F, K, V], key: Windowed[K], state: TaskState): F[Option[(V, Long)]] =
     val store = view.store.value
-    topicNamed(s"$application-$store-changelog").flatMap: changelog =>
+    changelogOf(store).flatMap: changelog =>
       view.key.serializer.serialize(changelog, Headers.empty, key.key).flatMap:
         case None        => F.pure(None)
         case Some(bytes) =>
@@ -1785,17 +1831,93 @@ private[xkafka] final class Task[F[_]](
   ): F[Vector[TaskOutput]] =
     // Java partitions a windowed key by the key alone, whichever topic it goes to.
     def base(target: Topic): F[Option[Chunk[Byte]]] = key.serializer.partitionedBy(target, record.headers, record.key).sequence.map(_.flatten)
-    for
-      target <- topic
-      k      <- key.serializer.serialize(target, record.headers, record.key)
-      v      <- value.serializer.serialize(target, record.headers, record.value)
-      by     <- base(target)
     // Java drops a record with a null key before its repartition topic, which here is a key its serializer writes as none.
-    yield
+    def output(target: Topic, k: Option[Chunk[Byte]], v: Option[Chunk[Byte]], by: Option[Chunk[Byte]]): Vector[TaskOutput] =
       val chosen = partitioner.map(chooser => (count: Int) => chooser.chosen(target, record.key, record.value, record.headers, count))
       if repartitioning && k.isEmpty then Vector.empty else Vector(TaskOutput(target, None, k, v, record.timestamp, record.headers, by, chosen))
+    def serialized(target: Topic): F[Vector[TaskOutput]] =
+      for
+        k  <- key.serializer.serialize(target, record.headers, record.key)
+        v  <- value.serializer.serialize(target, record.headers, record.value)
+        by <- base(target)
+      yield output(target, k, v, by)
+    (key.serializer.pureSerialize, value.serializer.pureSerialize) match
+      // Where both serializers write without an effect, as this library's own do, and the key is partitioned as it is written, the record is
+      // written in one step after its topic.
+      case (Some(keyOf), Some(valueOf)) => topic.flatMap: target =>
+          if key.serializer.partitionedBy(target, record.headers, record.key).isDefined then serialized(target)
+          else F.pure(output(target, keyOf(target, record.headers, record.key), valueOf(target, record.headers, record.value), None))
+      case _ => topic.flatMap(serialized)
+
+  /** What writing `record` to `topic` gives where its serializers write without an effect and its key is partitioned as it is written. */
+  private def writtenNow[K, V](
+      topic: Topic,
+      key: xkafka.Serde[F, K],
+      value: xkafka.Serde[F, V],
+      record: Travelling[K, V],
+      partitioner: Option[xkafka.streams.Partitioner[K, V]]
+  ): Option[Vector[TaskOutput]] =
+    (key.serializer.pureSerialize, value.serializer.pureSerialize) match
+      case (Some(keyOf), Some(valueOf)) if key.serializer.partitionedBy(topic, record.headers, record.key).isEmpty =>
+        val chosen = partitioner.map(chooser => (count: Int) => chooser.chosen(topic, record.key, record.value, record.headers, count))
+        val k      = keyOf(topic, record.headers, record.key)
+        Some(Vector(TaskOutput(topic, None, k, valueOf(topic, record.headers, record.value), record.timestamp, record.headers, None, chosen)))
+      case _ => None
 
   private def topicNamed(name: String): F[Topic] = Topic.from(name).leftMap(error => new KafkaException.InvalidValue(error)).liftTo[F]
+
+  /** The changelog topic of each store the task keeps, and each repartition topic it reads or writes, named once instead of for each record. A name
+    * not among them, or not a valid one, is named where it is needed, failing there as before.
+    */
+  private val changelogTopics: Map[String, Topic] = named((subtopology.kept.map(_.store.value) ++ stores.keys).distinct)(_ + "-changelog")
+
+  private val changelogs: Map[String, F[Topic]] = changelogTopics.map((store, topic) => store -> F.pure(topic))
+
+  private val repartitionTopics: Map[String, F[Topic]] =
+    named((subtopology.origins ++ subtopology.repartitions).collect { case Source.Repartitioned(repartition) => repartition.value }.distinct)(
+      _ + "-repartition"
+    ).map((repartition, topic) => repartition -> F.pure(topic))
+
+  private def named(names: List[String])(suffixed: String => String): Map[String, Topic] =
+    names.flatMap(name => Topic.from(s"$application-${suffixed(name)}").toOption.map(name -> _)).toMap
+
+  /** `record` folded into an aggregate kept in `store`, each serializer and the deserializer in its own step. */
+  private def aggregated[K, V, A](
+      store: Store,
+      key: xkafka.Serde[F, K],
+      value: xkafka.Serde[F, A],
+      initial: Option[A],
+      start: (K, V) => A,
+      add: (K, V, A) => A,
+      record: Travelling[K, V],
+      state: TaskState
+  ): F[(TaskState, Vector[Travelling[K, A]], Vector[TaskOutput])] =
+    changelogOf(store.value).flatMap: changelog =>
+      key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
+        // Java skips a record whose key is null, which here is a key its serializer writes as none.
+        case None        => F.pure((state, Vector.empty, Vector.empty))
+        case Some(bytes) => storedAt(state, store.value, bytes).flatMap: held =>
+            val updated =
+              held match
+                case None      => F.pure((start(record.key, record.value), record.timestamp, initial))
+                case Some(old) => value.deserializer.deserialize(changelog, Headers.empty, Some(old.value)).map: previous =>
+                    (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
+            updated.flatMap: (aggregate, timestamp, replaced) =>
+              value.serializer.serialize(changelog, Headers.empty, aggregate).map: written =>
+                val after  = state.written(store.value, bytes, written.map(Stored(_, timestamp)))
+                val logged = TaskOutput(changelog, Some(partition), Some(bytes), written, timestamp, Headers.empty)
+                (after, Vector(Travelling(record.key, aggregate, timestamp, record.headers, replaced)), Vector(logged))
+
+  /** A store's changelog and an aggregate's serializers and deserializer where none of them has an effect, so that it is folded around its store read
+    * alone.
+    */
+  private def pureAggregate[K, A](store: String, key: xkafka.Serde[F, K], value: xkafka.Serde[F, A]) =
+    (changelogTopics.get(store), key.serializer.pureSerialize, value.serializer.pureSerialize, value.deserializer.pureDeserialize).tupled
+
+  private def changelogOf(store: String): F[Topic] = changelogs.getOrElse(store, topicNamed(s"$application-$store-changelog"))
+
+  private def repartitionOf(repartition: String): F[Topic] =
+    repartitionTopics.getOrElse(repartition, topicNamed(s"$application-$repartition-repartition"))
 
 private[xkafka] object Task:
   /** Runs each of `closes`, each though one before it fails, as Java closes what it can, failing with the first failure, the others suppressed. */
