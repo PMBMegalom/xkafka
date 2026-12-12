@@ -26,6 +26,7 @@ import cats.Show
 import cats.arrow.FunctionK
 import cats.effect.{IO, Ref}
 import cats.effect.std.Console
+import cats.syntax.all.*
 import fs2.Chunk
 import munit.CatsEffectSuite
 import xkafka.internal.streams.{Task, TaskInput, TaskOutput, TaskState}
@@ -88,6 +89,21 @@ final class RecordStepsSuite extends CatsEffectSuite:
       assertEquals(pure._2.map(_._1).distinct.sorted, Vector("app-counts-changelog", "out"))
       val counts = pure._2.filter(_._1 == "out").map(_._4.map(bytes => java.nio.ByteBuffer.wrap(bytes.toArray).getLong))
       assertEquals(counts, Vector(Some(1L), Some(1L), Some(2L)))
+
+  test("a filter or map that throws fails processing the record, which does not throw itself"):
+    def throwing(name: String): Pipeline[IO] =
+      val failing = (_: Any) => throw new IllegalStateException(name)
+      to(
+        name match
+          case "filter" => read.filter(Named("f"))((_, value) => failing(value))
+          case _        => read.mapValues(Named("m"))(value => failing(value))
+      )
+    List("filter", "map").traverse_ { name =>
+      Task.inMemory[IO]("app", Topology.of(throwing(name)).orFail.subtopologies.head, 0).flatMap: task =>
+        IO(task.process(TaskState.empty, input("a", "x"), 0L)).attempt.flatMap: made =>
+          assert(made.isRight, s"$name: $made")
+          made.toOption.get.attempt.map(processed => assertEquals(processed.void.left.map(_.getMessage), Left(name)))
+    }
 
   test("filterRecord decides by the record's headers, time and origin, and leaves what it keeps as it is"):
     val byHeader = to(read.filterRecord(Named("f"))(_.headers.get[String]("trace").contains(Right("t1"))))
