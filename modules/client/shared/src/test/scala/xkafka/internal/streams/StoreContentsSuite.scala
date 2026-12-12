@@ -34,6 +34,16 @@ final class StoreContentsSuite extends FunSuite:
 
   private def of(keys: Chunk[Byte]*) = StoreContents.of(keys.zipWithIndex.map((k, n) => k -> held(n)))
 
+  test("keys held anywhere in a larger array compare by their own bytes as unsigned, a shorter key before a longer one it starts"):
+    val bytes = List(0, 1, 0x7f, 0x80, 0xfe, 0xff)
+    val keys  = List(List.empty[Int]) ++ bytes.map(List(_)) ++ (for a <- bytes; b <- bytes yield List(a, b)) ++ bytes.map(List(0x80, 0x80, _))
+    // Each key in the middle of an array of its own, so that only its own bytes may decide.
+    def slice(key: List[Int])                             = Chunk.array((0xff :: key ++ List(0)).map(_.toByte).toArray, 1, key.size)
+    def reference(left: List[Int], right: List[Int]): Int =
+      left.zip(right).map((a, b) => Integer.compare(a, b)).find(_ != 0).getOrElse(Integer.compare(left.size, right.size))
+    for left <- keys; right <- keys do
+      assertEquals(Integer.signum(StoreContents.keys.compare(slice(left), slice(right))), Integer.signum(reference(left, right)), s"$left vs $right")
+
   test("keys written as text by Serde.utf8 come in store order by their characters, capitals before lower-case letters"):
     val texts   = xkafka.Serde.utf8[cats.effect.SyncIO]
     val topic   = xkafka.Topic.from("t").toOption.get
