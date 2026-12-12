@@ -357,6 +357,20 @@ final class DriverClientSuite extends CatsEffectSuite:
           assertEquals(current, Right(()))
           assertEquals(sent, 1, "only the offset read under the current assignment should reach the client")
 
+  test("offsets read in one poll under the leases of two partitions are each recorded under their own, so revoking one leaves the other's"):
+    val other = LeaseKey("events", 1)
+    FakeDriver().flatMap: fake =>
+      transactional(fake, consumerSettings): (producer, consumer) =>
+        for
+          _       <- fake.assign(List(partition, other)) *> fake.until(_.count(_ == "assign") == 1)
+          read    <- fake.deliverTogether(List(0 -> 0L, 1 -> 0L)) *> consumer.records.chunks.take(1).compile.lastOrError
+          _       <- fake.revoke(List(other)) *> fake.until(_.contains("unassign"))
+          outcome <- read.traverse(recorded(producer, _))
+        yield
+          assertEquals(read.map(_.record.topicPartition.partition.value).toList, List(0, 1), "both records should come in one poll")
+          assertEquals(outcome.head, Some(Right(())))
+          assert(outcome.last.exists(illegalGeneration), s"an offset of the revoked partition should be rejected, got ${outcome.last}")
+
   test("with assignment fencing off, an offset read under a revoked assignment is still recorded, as it was before fencing"):
     FakeDriver().flatMap: fake =>
       transactional(fake, consumerSettings.withoutAssignmentFencing): (producer, consumer) =>
@@ -985,7 +999,7 @@ final class DriverClientSuite extends CatsEffectSuite:
       batches: Ref[IO, Map[Int, Vector[EncodedRecord]]],
       flushed: Ref[IO, Set[Int]],
       log: Ref[IO, Vector[String]],
-      queued: Ref[IO, List[PolledRecord]],
+      queued: Ref[IO, List[List[PolledRecord]]],
       pendingRebalances: Ref[IO, List[Rebalance[Int]]],
       inPoll: Ref[IO, Option[IO[Unit]]],
       holds: Ref[IO, List[Deferred[IO, Unit]]],
@@ -1016,9 +1030,13 @@ final class DriverClientSuite extends CatsEffectSuite:
     def until(condition: Vector[String] => Boolean): IO[Unit] =
       calls.map(condition).flatMap(done => if done then IO.unit else IO.sleep(5.millis) *> until(condition))
 
-    def assign: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(1, 1, List(partition)))
+    def assign: IO[Unit] = assign(List(partition))
 
-    def revoke: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(0, 0, List(partition)))
+    def assign(partitions: List[LeaseKey]): IO[Unit] = pendingRebalances.update(_ :+ Rebalance(1, 1, partitions))
+
+    def revoke: IO[Unit] = revoke(List(partition))
+
+    def revoke(partitions: List[LeaseKey]): IO[Unit] = pendingRebalances.update(_ :+ Rebalance(0, 0, partitions))
 
     def lose: IO[Unit] = pendingRebalances.update(_ :+ Rebalance(2, 2, List(partition)))
 
@@ -1036,21 +1054,15 @@ final class DriverClientSuite extends CatsEffectSuite:
 
     def deliver(offset: Long): IO[Unit] = deliver("events", offset)
 
-    /** Delivers a record of `topic`, which need not be a valid name, as a backend could answer. */
-    def deliver(topic: String, offset: Long): IO[Unit] =
-      queued.update(
-        _ :+ PolledRecord(
-          topic,
-          0,
-          offset,
-          Some(0L),
-          1,
-          0,
-          Some(Chunk.array("k".getBytes)),
-          Some(Chunk.array("v".getBytes)),
-          Headers.fromVector(Vector.empty)
-        )
-      )
+    /** Delivers a record of `topic`, which need not be a valid name, as a backend could answer, in a poll of its own. */
+    def deliver(topic: String, offset: Long): IO[Unit] = queued.update(_ :+ List(polledRecord(topic, 0, offset)))
+
+    /** Delivers a record of each partition of `events` at each offset, all in one poll. */
+    def deliverTogether(records: List[(Int, Long)]): IO[Unit] =
+      queued.update(_ :+ records.map((partition, offset) => polledRecord("events", partition, offset)))
+
+    private def polledRecord(topic: String, partition: Int, offset: Long): PolledRecord =
+      PolledRecord(topic, partition, offset, Some(0L), 1, 0, Some(Chunk.array("k".getBytes)), Some(Chunk.array("v".getBytes)), Headers.empty)
 
     /** Runs `action` inside the next poll, before that poll returns. */
     def duringNextPoll(action: IO[Unit]): IO[Unit] = inPoll.set(Some(action))
@@ -1173,7 +1185,7 @@ final class DriverClientSuite extends CatsEffectSuite:
 
     override def poll(consumer: Client, timeoutMillis: Int, maxRecords: Int): IO[Polled] =
       inPoll.getAndSet(None).flatMap(_.sequence_) *> queued.modify {
-        case head :: tail => (tail, List(head))
+        case head :: tail => (tail, head)
         case Nil          => (Nil, Nil)
       }.flatMap(polled => if polled.isEmpty then IO.sleep(5.millis).as(Polled.empty) else IO.pure(Polled.records(polled)))
 
@@ -1333,7 +1345,7 @@ final class DriverClientSuite extends CatsEffectSuite:
         Ref.of[IO, Map[Int, Vector[EncodedRecord]]](Map.empty),
         Ref.of[IO, Set[Int]](Set.empty),
         Ref.of[IO, Vector[String]](Vector.empty),
-        Ref.of[IO, List[PolledRecord]](Nil),
+        Ref.of[IO, List[List[PolledRecord]]](Nil),
         Ref.of[IO, List[Rebalance[Int]]](Nil),
         Ref.of[IO, Option[IO[Unit]]](None),
         Ref.of[IO, List[Deferred[IO, Unit]]](Nil),

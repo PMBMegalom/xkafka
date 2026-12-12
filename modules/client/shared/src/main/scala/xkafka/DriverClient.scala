@@ -1079,24 +1079,34 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
 
     private val pureDeserializers = (settings.keyDeserializer.pureDeserialize, settings.valueDeserializer.pureDeserialize).tupled
 
-    /** Decodes a poll's records in order, failing with the first that cannot be, checking each topic name the poll names once, as its records share a
-      * few. Where both deserializers read without an effect, as this library's own do, the whole poll is decoded in one step instead of a few for
-      * each record.
+    /** Decodes a poll's records in order, failing with the first that cannot be. What its records share, as they share a few topics and leases, is
+      * built once: each topic name checked, and each lease's membership. Where both deserializers read without an effect, as this library's own do,
+      * the whole poll is decoded in one step instead of a few for each record.
       */
     private def decodeAll(reads: Chunk[ReadRecord]): F[Chunk[CommittableConsumerRecord[F, K, V]]] =
       pureDeserializers match
         case Some((keyOf, valueOf)) => F.delay:
-            val topics = topicsOf(reads)
+            val (topics, memberships) = (topicsOf(reads), membershipsOf(reads))
             reads.map: read =>
               val source  = read.record
               val checked = reported(read, topics(source.topic))
-              built(read, checked, valid(keyOf(checked._1, source.headers, source.key)), valid(valueOf(checked._1, source.headers, source.value)))
-        case None => F.delay(topicsOf(reads)).flatMap(topics => reads.traverse(read => decode(read, topics(read.record.topic))))
+              val key     = valid(keyOf(checked._1, source.headers, source.key))
+              built(read, checked, memberships(read.lease), key, valid(valueOf(checked._1, source.headers, source.value)))
+        case None => F.delay((topicsOf(reads), membershipsOf(reads))).flatMap: (topics, memberships) =>
+            reads.traverse(read => decode(read, topics(read.record.topic), memberships(read.lease)))
 
     private def topicsOf(reads: Chunk[ReadRecord]): Map[String, Either[KafkaException, Topic]] =
       reads.foldLeft(Map.empty[String, Either[KafkaException, Topic]])((checked, read) =>
         val name = read.record.topic
         if checked.contains(name) then checked else checked.updated(name, Topic.from(name).leftMap(invalidBackendValue("topic", name, _)))
+      )
+
+    /** What a transaction records the offsets read under each lease against, one for all the poll's records read under it. */
+    private def membershipsOf(reads: Chunk[ReadRecord]): Map[Option[Lease], GroupMembership[F]] =
+      reads.foldLeft(Map.empty[Option[Lease], GroupMembership[F]])((built, read) =>
+        if built.contains(read.lease) then built
+        else
+          built.updated(read.lease, leases.membership(DriverConsumer.this, read.lease, groupHandle, releaseGroupMetadata, Some(committedElsewhere)))
       )
 
     private def valid[A](result: Either[Throwable, A]): A = result.fold(error => throw error, identity)
@@ -1113,18 +1123,23 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
         epoch("leader epoch", source.leaderEpoch)
       )
 
-    private def decode(read: ReadRecord, checked: Either[KafkaException, Topic]): F[CommittableConsumerRecord[F, K, V]] =
+    private def decode(
+        read: ReadRecord,
+        checked: Either[KafkaException, Topic],
+        membership: GroupMembership[F]
+    ): F[CommittableConsumerRecord[F, K, V]] =
       val source = read.record
       for
         // The checks of what the backend reported in one step.
         reported <- F.delay(reported(read, checked))
         key      <- settings.keyDeserializer.deserialize(reported._1, source.headers, source.key)
         value    <- settings.valueDeserializer.deserialize(reported._1, source.headers, source.value)
-      yield built(read, reported, key, value)
+      yield built(read, reported, membership, key, value)
 
     private def built(
         read: ReadRecord,
         reported: (Topic, Partition, Offset, Offset, Option[LeaderEpoch]),
+        shared: GroupMembership[F],
         key: K,
         value: V
     ): CommittableConsumerRecord[F, K, V] =
@@ -1146,7 +1161,7 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
         )
       val committable =
         new CommittableOffset[F]:
-          override val topicPartition: TopicPartition = TopicPartition(topic, partition)
+          override val topicPartition: TopicPartition = record.topicPartition
 
           override val nextOffset: Offset = portableNextOffset
 
@@ -1164,8 +1179,7 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
 
           override private[xkafka] val assignment: Option[Long] = Some(read.number)
 
-          override private[xkafka] val membership: GroupMembership[F] =
-            leases.membership(DriverConsumer.this, read.lease, groupHandle, releaseGroupMetadata, Some(committedElsewhere))
+          override private[xkafka] val membership: GroupMembership[F] = shared
 
       CommittableConsumerRecord(record, committable)
 
