@@ -61,9 +61,10 @@ final class RecordStepsSuite extends CatsEffectSuite:
 
   private def to(stream: KStream.Of[IO, String, String, KeyState.AsRead]) = stream.to(Named("write"), out, text, text)
 
+  /** `serde` serializing through an effect of its own, which a task cannot write a record in one step with. */
+  private def effectful[A](serde: Serde[IO, A]) = Serde(Serializer.instance[IO, A](serde.serializer.serialize), serde.deserializer)
+
   test("a task writes the same records to the same repartition, changelog and output topics whether its serializers have an effect or not"):
-    // Serializing through an effect of its own, which a task cannot write a record in one step with.
-    def effectful[A](serde: Serde[IO, A])                          = Serde(Serializer.instance[IO, A](serde.serializer.serialize), serde.deserializer)
     def counting(keys: Serde[IO, String], counts: Serde[IO, Long]) =
       read.selectKey(Named("k"))((key, _) => key).groupByKey(Repartition("r"), keys, keys).count(Named("c"), Store("counts")).toStream(Named("t"))
         .to(Named("write"), out, keys, counts)
@@ -89,6 +90,20 @@ final class RecordStepsSuite extends CatsEffectSuite:
       assertEquals(pure._2.map(_._1).distinct.sorted, Vector("app-counts-changelog", "out"))
       val counts = pure._2.filter(_._1 == "out").map(_._4.map(bytes => java.nio.ByteBuffer.wrap(bytes.toArray).getLong))
       assertEquals(counts, Vector(Some(1L), Some(1L), Some(2L)))
+
+  test(
+    "an aggregation skips a record whose key its serializer writes as none, as Java skips a null key, whether the serializer has an effect or not"
+  ):
+    def counting(keys: Serde[IO, Option[String]]): Pipeline[IO] =
+      KStream(Named("read"), in, keys, text).groupByKey(keys, text).count(Named("c"), Store("counts")).toStream(Named("t"))
+        .to(Named("write"), out, keys, Serde.long[IO])
+    val keyless = TaskInput(None, Some(Chunk.array("y".getBytes)), 1000L, traced, "in", 3, 8L)
+    for
+      pure   <- written(counting(text.option), input("a", "x"), keyless, input("a", "z"))
+      effect <- written(counting(effectful(text.option)), input("a", "x"), keyless, input("a", "z"))
+    yield
+      assertEquals(pure.map(_._1), Vector("a", "a"))
+      assertEquals(effect, pure)
 
   test("a filter or map that throws fails processing the record, which does not throw itself"):
     def throwing(name: String): Pipeline[IO] =

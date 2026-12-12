@@ -999,21 +999,22 @@ private[xkafka] final class Task[F[_]](
             // Java skips a record whose key is null: one read without a key, or one its serializer writes as none.
             case None             => F.pure((state, Vector.empty, Vector.empty))
             case Some((k, bytes)) => tableKept(store, value, changelog, k, bytes, record.value, record.timestamp, record.headers, state)
-      case Step.Aggregate(store, key, value, initial, start, add) => changelogOf(store.value).flatMap: changelog =>
-          key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
-            // Java skips a record whose key is null, which here is a key its serializer writes as none.
-            case None        => F.pure((state, Vector.empty, Vector.empty))
-            case Some(bytes) => storedAt(state, store.value, bytes).flatMap: held =>
-                val updated =
-                  held match
-                    case None      => F.pure((start(record.key, record.value), record.timestamp, initial))
-                    case Some(old) => value.deserializer.deserialize(changelog, Headers.empty, Some(old.value)).map: previous =>
-                        (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
-                updated.flatMap: (aggregate, timestamp, replaced) =>
-                  value.serializer.serialize(changelog, Headers.empty, aggregate).map: written =>
-                    val after  = state.written(store.value, bytes, written.map(Stored(_, timestamp)))
-                    val logged = TaskOutput(changelog, Some(partition), Some(bytes), written, timestamp, Headers.empty)
+      case Step.Aggregate(store, key, value, initial, start, add) => pureAggregate(store.value, key, value) match
+          case Some((changelog, keyOf, valueOf, readValue)) => keyOf(changelog, Headers.empty, record.key) match
+              // Java skips a record whose key is null, which here is a key its serializer writes as none.
+              case None        => F.pure((state, Vector.empty, Vector.empty))
+              case Some(bytes) => storedAt(state, store.value, bytes).flatMap: held =>
+                  val updated =
+                    held match
+                      case None      => Right((start(record.key, record.value), record.timestamp, initial))
+                      case Some(old) => readValue(changelog, Headers.empty, Some(old.value)).map: previous =>
+                          (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
+                  updated.liftTo[F].map: (aggregate, timestamp, replaced) =>
+                    val written = valueOf(changelog, Headers.empty, aggregate)
+                    val after   = state.written(store.value, bytes, written.map(Stored(_, timestamp)))
+                    val logged  = TaskOutput(changelog, Some(partition), Some(bytes), written, timestamp, Headers.empty)
                     (after, Vector(Travelling(record.key, aggregate, timestamp, record.headers, replaced)), Vector(logged))
+          case None => aggregated(store, key, value, initial, start, add, record, state)
       case Step.TableAggregate(store, key, value, start, add, subtract) => changelogOf(store.value).flatMap: changelog =>
           key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
             case None        => F.pure((state, Vector.empty, Vector.empty))
@@ -1833,15 +1834,50 @@ private[xkafka] final class Task[F[_]](
   /** The changelog topic of each store the task keeps, and each repartition topic it reads or writes, named once instead of for each record. A name
     * not among them, or not a valid one, is named where it is needed, failing there as before.
     */
-  private val changelogs: Map[String, F[Topic]] = named((subtopology.kept.map(_.store.value) ++ stores.keys).distinct)(_ + "-changelog")
+  private val changelogTopics: Map[String, Topic] = named((subtopology.kept.map(_.store.value) ++ stores.keys).distinct)(_ + "-changelog")
+
+  private val changelogs: Map[String, F[Topic]] = changelogTopics.map((store, topic) => store -> F.pure(topic))
 
   private val repartitionTopics: Map[String, F[Topic]] =
     named((subtopology.origins ++ subtopology.repartitions).collect { case Source.Repartitioned(repartition) => repartition.value }.distinct)(
       _ + "-repartition"
-    )
+    ).map((repartition, topic) => repartition -> F.pure(topic))
 
-  private def named(names: List[String])(suffixed: String => String): Map[String, F[Topic]] =
-    names.flatMap(name => Topic.from(s"$application-${suffixed(name)}").toOption.map(topic => name -> F.pure(topic))).toMap
+  private def named(names: List[String])(suffixed: String => String): Map[String, Topic] =
+    names.flatMap(name => Topic.from(s"$application-${suffixed(name)}").toOption.map(name -> _)).toMap
+
+  /** `record` folded into an aggregate kept in `store`, each serializer and the deserializer in its own step. */
+  private def aggregated[K, V, A](
+      store: Store,
+      key: xkafka.Serde[F, K],
+      value: xkafka.Serde[F, A],
+      initial: Option[A],
+      start: (K, V) => A,
+      add: (K, V, A) => A,
+      record: Travelling[K, V],
+      state: TaskState
+  ): F[(TaskState, Vector[Travelling[K, A]], Vector[TaskOutput])] =
+    changelogOf(store.value).flatMap: changelog =>
+      key.serializer.serialize(changelog, Headers.empty, record.key).flatMap:
+        // Java skips a record whose key is null, which here is a key its serializer writes as none.
+        case None        => F.pure((state, Vector.empty, Vector.empty))
+        case Some(bytes) => storedAt(state, store.value, bytes).flatMap: held =>
+            val updated =
+              held match
+                case None      => F.pure((start(record.key, record.value), record.timestamp, initial))
+                case Some(old) => value.deserializer.deserialize(changelog, Headers.empty, Some(old.value)).map: previous =>
+                    (add(record.key, record.value, previous), math.max(old.timestamp, record.timestamp), Some(previous))
+            updated.flatMap: (aggregate, timestamp, replaced) =>
+              value.serializer.serialize(changelog, Headers.empty, aggregate).map: written =>
+                val after  = state.written(store.value, bytes, written.map(Stored(_, timestamp)))
+                val logged = TaskOutput(changelog, Some(partition), Some(bytes), written, timestamp, Headers.empty)
+                (after, Vector(Travelling(record.key, aggregate, timestamp, record.headers, replaced)), Vector(logged))
+
+  /** A store's changelog and an aggregate's serializers and deserializer where none of them has an effect, so that it is folded around its store read
+    * alone.
+    */
+  private def pureAggregate[K, A](store: String, key: xkafka.Serde[F, K], value: xkafka.Serde[F, A]) =
+    (changelogTopics.get(store), key.serializer.pureSerialize, value.serializer.pureSerialize, value.deserializer.pureDeserialize).tupled
 
   private def changelogOf(store: String): F[Topic] = changelogs.getOrElse(store, topicNamed(s"$application-$store-changelog"))
 
