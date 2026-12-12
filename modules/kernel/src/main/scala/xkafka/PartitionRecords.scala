@@ -105,11 +105,13 @@ object PartitionRecords:
     private def followAssignments: Stream[F, Nothing] = assignments.evalMap(reconcile).drain
 
     /** Opens a stream for each assigned partition, so one appears as soon as the partition is owned, and ends the streams of revoked ones, and of
-      * those assigned again since their stream was opened, which may have been revoked between two looks at the assignment.
+      * those assigned again since their stream was opened, which may have been revoked between two looks at the assignment. It does both under one
+      * hold of the lock, so a record routed meanwhile, which opens its partition's stream, is not taken for one the report revoked.
       */
     private def reconcile(report: AssignmentReport): F[Unit] =
-      report.assigned.toList.traverse_(partition => stateFor(partition, Some(report.lease(partition)), F.pure(true), assigned = true).void) >>
-        revokeMissing(report)
+      mutex.lock.surround:
+        report.assigned.toList.traverse_(partition => stateHeld(partition, Some(report.lease(partition)), F.pure(true), assigned = true).void) >>
+          revokeMissing(report)
 
     /** Routes a record, opening the partition's stream first if the assignment has not reported it yet.
       *
@@ -119,7 +121,7 @@ object PartitionRecords:
       */
     private def route(record: CommittableConsumerRecord[F, K, V]): F[Unit] =
       val number = record.offset.assignment.filter(_ => consumer.numbersAssignments)
-      stateFor(record.record.topicPartition, number, held(record), assigned = false).flatMap(_.traverse_(routedTo(_, record)))
+      mutex.lock.surround(stateHeld(record.record.topicPartition, number, held(record), assigned = false)).flatMap(_.traverse_(routedTo(_, record)))
 
     private def held(record: CommittableConsumerRecord[F, K, V]): F[Boolean] = record.offset.stillHeld.getOrElse(F.pure(true))
 
@@ -170,30 +172,30 @@ object PartitionRecords:
         .unchunks
       )
 
-    /** The state of the partition's `assignment`, where it is not one the stream has moved past. A later one ends the stream of an earlier, as the
-      * partition was revoked in between, and a record of an earlier one is not handed out, its partition having been revoked since.
+    /** The state of the partition's `assignment`, where it is not one the stream has moved past, under the runtime's lock. A later one ends the
+      * stream of an earlier, as the partition was revoked in between, and a record of an earlier one is not handed out, its partition having been
+      * revoked since.
       */
-    private def stateFor(
+    private def stateHeld(
         topicPartition: TopicPartition,
         assignment: Option[Long],
         held: F[Boolean],
         assigned: Boolean
     ): F[Option[PartitionState[F, K, V]]] =
-      mutex.lock.surround:
-        held.ifM(
-          states.get.map(_.get(topicPartition)).flatMap:
-            case Some(state) => assignment match
-                case Some(number) if number > state.assignment =>
-                  F.uncancelable(_ => ended(List(state))) *> stateOf(topicPartition, number).map(Some(_))
-                case Some(number) if number < state.assignment => F.pure(None)
-                case _                                         => F.pure(Some(state))
-            // A record of an assignment whose stream has ended opens none: its partition was revoked. The assignment itself opens one.
-            case None => retired.get.flatMap: ended =>
-                val past = !assigned && assignment.exists(number => ended.get(topicPartition).exists(_ >= number))
-                if past then F.pure(None) else stateOf(topicPartition, assignment.getOrElse(0L)).map(Some(_))
-          ,
-          F.pure(None)
-        )
+      held.ifM(
+        states.get.map(_.get(topicPartition)).flatMap:
+          case Some(state) => assignment match
+              case Some(number) if number > state.assignment =>
+                F.uncancelable(_ => ended(List(state))) *> stateOf(topicPartition, number).map(Some(_))
+              case Some(number) if number < state.assignment => F.pure(None)
+              case _                                         => F.pure(Some(state))
+          // A record of an assignment whose stream has ended opens none: its partition was revoked. The assignment itself opens one.
+          case None => retired.get.flatMap: ended =>
+              val past = !assigned && assignment.exists(number => ended.get(topicPartition).exists(_ >= number))
+              if past then F.pure(None) else stateOf(topicPartition, assignment.getOrElse(0L)).map(Some(_))
+        ,
+        F.pure(None)
+      )
 
     private def stateOf(topicPartition: TopicPartition, assignment: Long): F[PartitionState[F, K, V]] =
       states.get.flatMap: current =>
@@ -212,14 +214,13 @@ object PartitionRecords:
               _ <- output.send(readable(state)).void
             yield state
 
-    /** Ends the streams of the partitions the assignment no longer has. A stream opened by a record of a later assignment than the report knew of is
-      * not one it can speak for: the report was taken before that assignment, and is reconciled late.
+    /** Ends the streams of the partitions the assignment no longer has, under the runtime's lock. A stream opened by a record of a later assignment
+      * than the report knew of is not one it can speak for: the report was taken before that assignment, and is reconciled late.
       */
     private def revokeMissing(report: AssignmentReport): F[Unit] =
-      mutex.lock.surround:
-        F.uncancelable: _ =>
-          states.get.flatMap: current =>
-            ended(current.removedAll(report.assigned).values.toList.filter(state => state.assignment <= report.lease(state.topicPartition)))
+      F.uncancelable: _ =>
+        states.get.flatMap: current =>
+          ended(current.removedAll(report.assigned).values.toList.filter(state => state.assignment <= report.lease(state.topicPartition)))
 
     /** Ends the streams of partitions revoked, under the runtime's lock. librdkafka keeps a partition paused through its revocation, so one paused
       * for its reader is resumed, to be fetched once assigned again. Each is resumed under its own lock, after a pause being made for a record, and
