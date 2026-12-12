@@ -1252,18 +1252,28 @@ private[xkafka] final class Task[F[_]](
       start: Long,
       written: Option[Chunk[Byte]],
       timestamp: Long
-  ): F[(TaskState, TaskOutput)] =
-    clockOf(state, store).flatMap: clock =>
+  ): F[(TaskState, TaskOutput)] = windowPutThen(state, store, retention, changelog, bytes, start, written, timestamp)((after, log) => (after, log))
+
+  /** What `made` makes of `windowPut`'s state and changelog record, in the same step where the task holds the store's clock and it does not move. */
+  private def windowPutThen[R](
+      state: TaskState,
+      store: String,
+      retention: Long,
+      changelog: Topic,
+      bytes: Chunk[Byte],
+      start: Long,
+      written: Option[Chunk[Byte]],
+      timestamp: Long
+  )(made: (TaskState, TaskOutput) => R): F[R] =
+    def put(clock: Long): F[R] =
       val windowed = WindowStore.key(bytes, start)
       val ticked   = math.max(clock, start)
-      val kept   = if WindowStore.expired(start, ticked, retention) then state else state.written(store, windowed, written.map(Stored(_, timestamp)))
-      val pruned = if ticked > clock then swept(kept, store, ticked - retention) else F.pure(kept)
-      pruned.map(after =>
-        (
-          after.copy(clocks = after.clocks.updated(store, ticked)),
-          TaskOutput(changelog, Some(partition), Some(windowed), written, timestamp, Headers.empty)
-        )
-      )
+      val kept = if WindowStore.expired(start, ticked, retention) then state else state.written(store, windowed, written.map(Stored(_, timestamp)))
+      val log  = TaskOutput(changelog, Some(partition), Some(windowed), written, timestamp, Headers.empty)
+      def timed(after: TaskState) =
+        if after.clocks.get(store).contains(ticked) then after else after.copy(clocks = after.clocks.updated(store, ticked))
+      if ticked > clock then swept(kept, store, ticked - retention).map(after => made(timed(after), log)) else F.pure(made(timed(kept), log))
+    state.clocks.get(store).fold(clockOf(state, store).flatMap(put))(put)
 
   /** The windows `step` updates for `record`, as Java's windowed aggregation does: each window the record falls in that has not closed, by the step's
     * stream time less its grace, is folded from its value, or started where the store has none, then kept unless expired by the store's clock, and
@@ -1296,6 +1306,15 @@ private[xkafka] final class Task[F[_]](
           .flatMap((aggregate, timestamp, replaced) =>
             value.serializer.serialize(changelog, Headers.empty, aggregate).map(written => (aggregate, timestamp, replaced, written))
           )
+    // The window folded and put, passing on its result after what is passed on already.
+    def put(
+        changelog: Topic,
+        bytes: Chunk[Byte],
+        window: Window
+    )(current: TaskState, forwarded: Vector[Travelling[Windowed[K], A]], logged: Vector[TaskOutput]): F[Windowing[K, A]] =
+      folded(current, changelog, WindowStore.key(bytes, window.start)).flatMap: (aggregate, timestamp, replaced, written) =>
+        windowPutThen(current, store.value, retention, changelog, bytes, window.start, written, timestamp): (after, log) =>
+          (after, forwarded :+ Travelling(Windowed(record.key, window), aggregate, timestamp, record.headers, replaced), logged :+ log)
     def keyed(changelog: Topic, written: Option[Chunk[Byte]]): F[Windowing[K, A]] =
       written match
         case None        => F.pure((state, Vector.empty, Vector.empty))
@@ -1306,11 +1325,11 @@ private[xkafka] final class Task[F[_]](
           val closeTime  = streamTime - windows.graceMillis
           val open       = windows.windowsFor(record.timestamp).filter(_.end > closeTime)
           val updated    =
-            open.foldLeftM((timed, Vector.empty[Travelling[Windowed[K], A]], Vector.empty[TaskOutput])):
-              case ((current, forwarded, logged), window) => folded(current, changelog, WindowStore.key(bytes, window.start)).flatMap:
-                  (aggregate, timestamp, replaced, written) =>
-                    windowPut(current, store.value, retention, changelog, bytes, window.start, written, timestamp).map: (after, log) =>
-                      (after, forwarded :+ Travelling(Windowed(record.key, window), aggregate, timestamp, record.headers, replaced), logged :+ log)
+            open match
+              // A tumbling window's record falls in one window.
+              case window :: Nil => put(changelog, bytes, window)(timed, Vector.empty, Vector.empty)
+              case _             => open.foldLeftM((timed, Vector.empty[Travelling[Windowed[K], A]], Vector.empty[TaskOutput])):
+                  case ((current, forwarded, logged), window) => put(changelog, bytes, window)(current, forwarded, logged)
           if !emitOnClose then updated
           else
             val size = windows.sizeMillis
