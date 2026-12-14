@@ -373,7 +373,26 @@ private[xkafka] final class Task[F[_]](
     .map(written => (state.copy(dirty = state.dirty.view.mapValues(_.cleared).toMap), written.toVector))
 
   private def entered(entry: Entry[F], state: TaskState, input: TaskInput, now: Long): F[(TaskState, Vector[TaskOutput])] =
-    read(entry.origin, input).flatMap(pushed(entry.consumer, _, state, now))
+    // A record read without an effect goes on in the same step, so a function it runs, mapped over a deserializer or given to a step, throws here,
+    // and is raised as a later step raises it.
+    try
+      readNow(entry.origin, input) match
+        case Some(made) => made.fold(F.raiseError, pushed(entry.consumer, _, state, now))
+        case None       => read(entry.origin, input).flatMap(pushed(entry.consumer, _, state, now))
+    catch case scala.util.control.NonFatal(failure) => F.raiseError(failure)
+
+  /** The record `origin` gives for `input` where it is read without an effect: from a topic named already, by deserializers that have none. */
+  private def readNow[K, V](origin: Origin[F, K, V], input: TaskInput): Option[Either[Throwable, Travelling[K, V]]] =
+    def from(topic: Option[Topic], key: xkafka.Serde[F, K], value: xkafka.Serde[F, V]) =
+      (topic, key.deserializer.pureDeserialize, value.deserializer.pureDeserialize).mapN: (source, keyOf, valueOf) =>
+        for
+          k <- keyOf(source, input.headers, input.key)
+          v <- valueOf(source, input.headers, input.value)
+        yield Travelling(k, v, input.timestamp, input.headers)
+    origin match
+      case Origin.Input(_, topics, key, value)                 => from(Some(topics.find(_.value == input.topic).getOrElse(topics.head)), key, value)
+      case Origin.Repartitioned(repartition, key, value, _, _) => from(repartitionNamed.get(repartition.value), key, value)
+      case Origin.Exchanged(_, _)                              => Some(Right(Travelling(input.key, input.value, input.timestamp, input.headers)))
 
   /** The record `origin` gives for `input`. */
   private def read[K, V](origin: Origin[F, K, V], input: TaskInput): F[Travelling[K, V]] =
@@ -1873,10 +1892,12 @@ private[xkafka] final class Task[F[_]](
 
   private val changelogs: Map[String, F[Topic]] = changelogTopics.map((store, topic) => store -> F.pure(topic))
 
-  private val repartitionTopics: Map[String, F[Topic]] =
+  private val repartitionNamed: Map[String, Topic] =
     named((subtopology.origins ++ subtopology.repartitions).collect { case Source.Repartitioned(repartition) => repartition.value }.distinct)(
       _ + "-repartition"
-    ).map((repartition, topic) => repartition -> F.pure(topic))
+    )
+
+  private val repartitionTopics: Map[String, F[Topic]] = repartitionNamed.map((repartition, topic) => repartition -> F.pure(topic))
 
   private def named(names: List[String])(suffixed: String => String): Map[String, Topic] =
     names.flatMap(name => Topic.from(s"$application-${suffixed(name)}").toOption.map(name -> _)).toMap
