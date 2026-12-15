@@ -94,6 +94,53 @@ final class RecordStepsSuite extends CatsEffectSuite:
       assertEquals(counts, Vector(Some(1L), Some(1L), Some(2L)))
 
   test(
+    "a task reads the same records and fails the same ones, the key's failure first, naming the topic read, whether its deserializers have an effect or not"
+  ):
+    val numbers = Serde.long[IO]
+    // A function mapped over a deserializer that throws, for a negative key.
+    val checked = Serde(numbers.serializer, numbers.deserializer.map(n => if n < 0 then throw new IllegalStateException(s"negative $n") else n))
+    def effectfulRead[A](serde: Serde[IO, A]) = Serde(serde.serializer, Deserializer.instance[IO, A](serde.deserializer.deserialize))
+    def counting(keys: Serde[IO, Long], values: Serde[IO, Long]) =
+      KStream(Named("read"), in, keys, values).selectKey(Named("k"))((key, _) => key).groupByKey(Repartition("r"), keys, values)
+        .count(Named("c"), Store("counts")).toStream(Named("t")).to(Named("write"), out, keys, numbers)
+    def long(n: Long)                                               = Chunk.array(java.nio.ByteBuffer.allocate(8).putLong(n).array)
+    def bytes(size: Int)                                            = Chunk.array(Array.fill(size)(1.toByte))
+    def record(key: Chunk[Byte], value: Chunk[Byte], topic: String) = TaskInput(Some(key), Some(value), 1000L, traced, topic, 3, 7L)
+    def reads(topic: String)                                        =
+      List(
+        record(long(1), long(2), topic),
+        record(bytes(3), long(2), topic),
+        record(long(1), bytes(5), topic),
+        record(bytes(3), bytes(5), topic),
+        record(long(-4), long(2), topic)
+      )
+    // What each record makes from a fresh task, or the message it fails with; processing a record never throws itself.
+    def outcomes(keys: Serde[IO, Long], values: Serde[IO, Long], subtopology: Int, topic: String) =
+      Task.inMemory[IO]("app", Topology.of(counting(keys, values)).orFail.subtopologies(subtopology), 0).flatMap: task =>
+        reads(topic).traverse: input =>
+          IO(task.process(TaskState.empty, input, 0L)).flatMap(_.attempt)
+            .map(_.bimap(_.getMessage, _._2.map(o => (o.topic.value, o.key.map(_.toList), o.value.map(_.toList)))))
+    List(0 -> "in", 1 -> "app-r-repartition").traverse_ { (subtopology, topic) =>
+      for
+        pure   <- outcomes(checked, numbers, subtopology, topic)
+        keys   <- outcomes(effectfulRead(checked), numbers, subtopology, topic)
+        values <- outcomes(checked, effectfulRead(numbers), subtopology, topic)
+      yield
+        assertEquals(keys, pure, topic)
+        assertEquals(values, pure, topic)
+        assert(pure.head.isRight, s"$topic: ${pure.head}")
+        assertEquals(
+          pure.tail.map(_.left.toOption),
+          List(
+            Some(s"a long is 8 bytes, but a record of topic '$topic' held 3"),
+            Some(s"a long is 8 bytes, but a record of topic '$topic' held 5"),
+            Some(s"a long is 8 bytes, but a record of topic '$topic' held 3"),
+            Some("negative -4")
+          )
+        )
+    }
+
+  test(
     "an aggregation skips a record whose key its serializer writes as none, as Java skips a null key, whether the serializer has an effect or not"
   ):
     def counting(keys: Serde[IO, Option[String]]): Pipeline[IO] =
@@ -157,6 +204,22 @@ final class RecordStepsSuite extends CatsEffectSuite:
         IO(task.process(TaskState.empty, input("a", "x"), 0L)).attempt.flatMap: made =>
           assert(made.isRight, s"$name: $made")
           made.toOption.get.attempt.map(processed => assertEquals(processed.void.left.map(_.getMessage), Left(name)))
+    }
+
+  test("an aggregator that throws on a key the task wrote fails processing the record, which does not throw itself, windowed or not"):
+    val failing   = (kept: String, next: String) => if next == "bad" then throw new IllegalStateException(s"bad after $kept") else kept + next
+    val grouped   = read.groupByKey(text, text)
+    val windows   = TimeWindows.tumbling(10.seconds, grace = 0.seconds)
+    val plain     = grouped.reduce(Named("r"), Store("kept"))(failing).toStream(Named("t")).to(Named("write"), out, text, text)
+    val inWindows =
+      grouped.windowedBy(windows).reduce(Named("r"), Store("kept"))(failing).toStream(Named("t"))
+        .to(Named("write"), out, Windowed.timeSerde(text, 10.seconds), text)
+    List("plain" -> plain, "windowed" -> inWindows).traverse_ { (name, pipeline) =>
+      Task.inMemory[IO]("app", Topology.of(pipeline).orFail.subtopologies.head, 0).flatMap: task =>
+        task.process(TaskState.empty, input("a", "x"), 0L).flatMap: (wrote, _) =>
+          IO(task.process(wrote, input("a", "bad"), 0L)).attempt.flatMap: made =>
+            assert(made.isRight, s"$name: $made")
+            made.toOption.get.attempt.map(processed => assertEquals(processed.void.left.map(_.getMessage), Left("bad after x"), name))
     }
 
   test("filterRecord decides by the record's headers, time and origin, and leaves what it keeps as it is"):
