@@ -206,6 +206,22 @@ final class RecordStepsSuite extends CatsEffectSuite:
           made.toOption.get.attempt.map(processed => assertEquals(processed.void.left.map(_.getMessage), Left(name)))
     }
 
+  test("an aggregator that throws on a key the task wrote fails processing the record, which does not throw itself, windowed or not"):
+    val failing   = (kept: String, next: String) => if next == "bad" then throw new IllegalStateException(s"bad after $kept") else kept + next
+    val grouped   = read.groupByKey(text, text)
+    val windows   = TimeWindows.tumbling(10.seconds, grace = 0.seconds)
+    val plain     = grouped.reduce(Named("r"), Store("kept"))(failing).toStream(Named("t")).to(Named("write"), out, text, text)
+    val inWindows =
+      grouped.windowedBy(windows).reduce(Named("r"), Store("kept"))(failing).toStream(Named("t"))
+        .to(Named("write"), out, Windowed.timeSerde(text, 10.seconds), text)
+    List("plain" -> plain, "windowed" -> inWindows).traverse_ { (name, pipeline) =>
+      Task.inMemory[IO]("app", Topology.of(pipeline).orFail.subtopologies.head, 0).flatMap: task =>
+        task.process(TaskState.empty, input("a", "x"), 0L).flatMap: (wrote, _) =>
+          IO(task.process(wrote, input("a", "bad"), 0L)).attempt.flatMap: made =>
+            assert(made.isRight, s"$name: $made")
+            made.toOption.get.attempt.map(processed => assertEquals(processed.void.left.map(_.getMessage), Left("bad after x"), name))
+    }
+
   test("filterRecord decides by the record's headers, time and origin, and leaves what it keeps as it is"):
     val byHeader = to(read.filterRecord(Named("f"))(_.headers.get[String]("trace").contains(Right("t1"))))
     val byTime   = to(read.filterRecord(Named("f"))(_.timestamp.epochMillis >= 2000L))
