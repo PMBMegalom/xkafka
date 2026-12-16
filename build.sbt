@@ -22,6 +22,8 @@ ThisBuild / startYear       := Some(2026)
 ThisBuild / licenses        := Seq("MIT" -> url("https://opensource.org/license/mit"))
 ThisBuild / tlJdkRelease    := Some(17)
 ThisBuild / tlFatalWarnings := true
+// The site is published from release tags only, so it always documents the latest release.
+ThisBuild / tlSitePublishBranch := None
 
 val catsEffectVersion    = "3.7.1"
 val catsTaglessVersion   = "0.16.6"
