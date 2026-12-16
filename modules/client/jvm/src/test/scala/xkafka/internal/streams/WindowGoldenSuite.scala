@@ -732,11 +732,18 @@ final class WindowGoldenSuite extends CatsEffectSuite:
     )
 
   /** The cases `JoinPropertiesSuite` generates, as records of each topic, so that its model is held to Java's rules. */
-  private def generated(seed: Long, one: String, other: String, bare: Set[String]): List[List[(String, String, String, Long)]] =
-    JoinPropertiesSuite.cases(seed, 40, one, other, bare).map(_.map(event => (event.topic, event.key.orNull, event.value.orNull, event.timestamp)))
+  private def generated(
+      seed: Long,
+      one: String,
+      other: String,
+      keyless: Set[String],
+      valueless: Set[String]
+  ): List[List[(String, String, String, Long)]] =
+    JoinPropertiesSuite.cases(seed, 40, one, other, keyless, valueless)
+      .map(_.map(event => (event.topic, event.key.orNull, event.value.orNull, event.timestamp)))
 
   test("a stream joined and left joined with a table writes what Java's joins do for the records the join properties generate"):
-    generated(3301L, "orders", "users", Set("users")).traverse_ { inputs =>
+    generated(3301L, "orders", "users", Set("users"), Set("orders", "users")).traverse_ { inputs =>
       val orders = KStream(Named("orders"), Topic.from("orders").orFail, text, text.option)
       sameFrom(
         orders
@@ -854,7 +861,7 @@ final class WindowGoldenSuite extends CatsEffectSuite:
     )
 
   test("two tables joined, left joined and outer joined write what Java's joins do for the records the join properties generate"):
-    generated(4409L, "left", "right", Set("left", "right")).traverse_ { inputs =>
+    generated(4409L, "left", "right", Set("left", "right"), Set("left", "right")).traverse_ { inputs =>
       def ours(joined: KTable.Of[IO, String, String, Option]) = joined.toStream(Named("changes")).to(Named("write"), out, text, text.option)
       def theirs(join: (JavaTable[String, String], JavaTable[String, String]) => JavaTable[String, String])(builder: StreamsBuilder) =
         join(javaTable(builder, "left", "lefts"), javaTable(builder, "right", "rights")).toStream.to("out")

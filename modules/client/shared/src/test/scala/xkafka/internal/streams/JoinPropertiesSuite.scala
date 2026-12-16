@@ -64,7 +64,7 @@ final class JoinPropertiesSuite extends CatsEffectSuite:
       .map(_._2)
 
   test("a stream joined and left joined with a table writes what the model does, each record with what the table holds when it comes"):
-    cases(3301L, 200, "orders", "users", Set("users")).traverse_ { events =>
+    cases(3301L, 200, "orders", "users", Set("users"), Set("orders", "users")).traverse_ { events =>
       // Read as optional, so that a record without a value reaches the join, which drops it, as Java's does.
       val orders = KStream(Named("orders"), Topic.from("orders").orFail, text, text.option)
       val inner  = orders.join(Named("join"), table("users"))((o, u) => s"${o.getOrElse("?")}:$u").to(Named("write"), out, text, text)
@@ -76,7 +76,7 @@ final class JoinPropertiesSuite extends CatsEffectSuite:
     }
 
   test("two tables joined, left joined and outer joined write what the model does, deletes on either side included"):
-    cases(4409L, 200, "left", "right", Set("left", "right")).traverse_ { events =>
+    cases(4409L, 200, "left", "right", Set("left", "right"), Set("left", "right")).traverse_ { events =>
       def written(joined: KTable.Of[IO, String, String, Option]) = joined.toStream(Named("changes")).to(Named("write"), out, text, text.option)
       val inner                                                  = written(table("left").join(Named("join"), table("right"))((a, b) => s"$a+$b"))
       val left  = written(table("left").leftJoin(Named("join"), table("right"))((a, b) => s"$a+${b.getOrElse("-")}"))
@@ -127,18 +127,18 @@ object JoinPropertiesSuite:
   enum Kind:
     case Inner, Left, Outer
 
-  /** Cases of up to 40 records of `one` topic and `other`, of three keys, their times mostly moving on; of the topics `bare` names, a few records
-    * have no key and some no value.
+  /** Cases of up to 40 records of `one` topic and `other`, of three keys, their times mostly moving on; a few records of the topics `keyless` names
+    * have no key, and some of those `valueless` names no value. A stream's records always have a key, since its key serde would fail on one without.
     */
-  def cases(seed: Long, many: Int, one: String, other: String, bare: Set[String]): List[List[Event]] =
+  def cases(seed: Long, many: Int, one: String, other: String, keyless: Set[String], valueless: Set[String]): List[List[Event]] =
     val random = Random(seed)
     List.fill(many):
       List.tabulate(1 + random.nextInt(40))(index => index).foldLeft((Vector.empty[Event], 1000L)): (made, index) =>
         val (events, last) = made
         val time           = math.max(0L, last + random.nextInt(3000) - 1000L)
         val topic          = if random.nextBoolean() then one else other
-        val key            = Option.when(random.nextInt(15) != 0 || !bare(topic))(s"k${random.nextInt(3)}")
-        val value          = Option.when(random.nextInt(5) != 0 || !bare(topic))(s"v$index")
+        val key            = Option.when(random.nextInt(15) != 0 || !keyless(topic))(s"k${random.nextInt(3)}")
+        val value          = Option.when(random.nextInt(5) != 0 || !valueless(topic))(s"v$index")
         (events :+ Event(topic, key, value, time), time)
       ._1.toList
 
@@ -341,7 +341,11 @@ object JoinPropertiesSuite:
     val random = Random(seed)
     List.fill(many):
       val limit = List(1000L, 2000L, 5000L)(random.nextInt(3))
-      (limit, cases(random.nextLong(), 1, "users", "users", Set("users")).head.map(event => event.copy(timestamp = event.timestamp / 500L * 500L)))
+      (
+        limit,
+        cases(random.nextLong(), 1, "users", "users", Set("users"), Set("users")).head
+          .map(event => event.copy(timestamp = event.timestamp / 500L * 500L))
+      )
 
   /** Java's suppression of a table's changes for a time limit, from its rules (`KTableSuppressProcessorSupplier`,
     * `InMemoryTimeOrderedKeyValueChangeBuffer`): the table drops a record without a key and passes on every other, a delete included. The buffer's
