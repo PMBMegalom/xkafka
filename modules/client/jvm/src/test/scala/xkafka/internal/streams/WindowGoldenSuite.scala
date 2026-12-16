@@ -146,6 +146,26 @@ final class WindowGoldenSuite extends CatsEffectSuite:
       text.deserializer
     )
 
+  // The cases `WindowPropertiesSuite` holds against its model on every platform, here against Java, so that the model is held to Java's rules.
+  test("counting in the windows and records the window properties generate writes, logs and keeps what Java does"):
+    WindowPropertiesSuite.cases(1093L, 40).traverse_ { (windows, inputs) =>
+      val retention = windows.sizeMillis + windows.graceMillis
+      same[java.lang.Long, Long](
+        KStream(Named("read-p"), in, text, text).groupByKey(text, text).windowedBy(windows).count(Named("count-p"), Store("counts"))
+          .toStream(Named("to-stream-p")).to(Named("write-p"), out, Windowed.timeSerde(text, 10.seconds), count),
+        materialized =>
+          _.stream[String, String]("in").groupByKey
+            .windowedBy(JavaTimeWindows.ofSizeAndGrace(Duration.ofSeconds(10), Duration.ofMillis(windows.graceMillis)).advanceBy(Duration.ofMillis(
+              windows.advanceMillis
+            ))).count(materialized("counts").withValueSerde(Serdes.Long)).toStream
+            .to("out", Produced.`with`(WindowedSerdes.timeWindowedSerdeFrom(classOf[String], 10000L), Serdes.Long)),
+        "counts",
+        count.deserializer,
+        inputs.zipWithIndex.map { case ((key, timestamp), index) => (key, index.toString, timestamp) },
+        Duration.ofMillis(retention)
+      )
+    }
+
   test("aggregating windows of records grouped by a new key goes through the repartition topic as Java's does"):
     same[java.lang.Long, Long](
       KStream(Named("read-3"), in, text, text).groupBy(Repartition("by-value"), text, text)((k, v) => if v < "f" then k else s"$k!")
@@ -294,6 +314,25 @@ final class WindowGoldenSuite extends CatsEffectSuite:
       size = Duration.ofSeconds(5)
     )
 
+  test("reducing in the sliding windows and records the window properties generate writes, logs and keeps what Java does"):
+    WindowPropertiesSuite.slidingCases(7703L, 40).traverse_ { (windows, inputs) =>
+      val difference = windows.differenceMillis
+      same[String, String](
+        KStream(Named("read-p"), in, text, text).groupByKey(text, text).windowedBy(windows).reduce(Named("reduce-p"), Store("joined"))(_ + _)
+          .toStream(Named("to-stream-p")).to(Named("write-p"), out, Windowed.timeSerde(text, difference.millis), text),
+        materialized =>
+          _.stream[String, String]("in").groupByKey
+            .windowedBy(JavaSlidingWindows.ofTimeDifferenceAndGrace(Duration.ofMillis(difference), Duration.ofMillis(windows.graceMillis)))
+            .reduce((a, b) => a + b, materialized("joined").withValueSerde(Serdes.String)).toStream
+            .to("out", Produced.`with`(WindowedSerdes.timeWindowedSerdeFrom(classOf[String], difference), Serdes.String)),
+        "joined",
+        text.deserializer,
+        inputs.zipWithIndex.map { case ((key, timestamp), index) => (key, s"v$index,", timestamp) },
+        Duration.ofMillis(2 * difference + windows.graceMillis),
+        Duration.ofMillis(difference)
+      )
+    }
+
   test("reducing in sliding windows emitted once they close writes what Java does"):
     same[String, String](
       KStream(Named("read-8"), in, text, text).groupByKey(text, text).windowedBy(sliding).withRetention(1.minute).emitOnWindowClose
@@ -379,6 +418,20 @@ final class WindowGoldenSuite extends CatsEffectSuite:
           .to("out", Produced.`with`(WindowedSerdes.sessionWindowedSerdeFrom(classOf[String]), Serdes.Long)),
       "counts"
     )
+
+  test("reducing in the sessions and records the window properties generate writes and logs what Java does"):
+    WindowPropertiesSuite.sessionCases(6607L, 40).traverse_ { (windows, inputs) =>
+      sameEverywhere(
+        KStream(Named("read-p"), in, text, text).groupByKey(text, text).windowedBy(windows).reduce(Named("reduce-p"), Store("joined"))(_ + _)
+          .toStream(Named("to-stream-p")).to(Named("write-p"), out, Windowed.sessionSerde(text), text.option),
+        _.stream[String, String]("in").groupByKey
+          .windowedBy(JavaSessionWindows.ofInactivityGapAndGrace(Duration.ofMillis(windows.gapMillis), Duration.ofMillis(windows.graceMillis)))
+          .reduce((a, b) => a + b, Materialized.as[String, String, SessionStore[Bytes, Array[Byte]]]("joined").withValueSerde(Serdes.String)).toStream
+          .to("out", Produced.`with`(WindowedSerdes.sessionWindowedSerdeFrom(classOf[String]), Serdes.String)),
+        inputs.zipWithIndex.map { case ((key, timestamp), index) => (key, s"v$index,", timestamp) },
+        None
+      )
+    }
 
   test("reducing in sessions merges them in Java's order, and writes and logs what Java does"):
     sameSessions[String](
@@ -482,6 +535,23 @@ final class WindowGoldenSuite extends CatsEffectSuite:
       closing
     )
 
+  test("final results of the windows and records the window properties generate go on as Java's do"):
+    WindowPropertiesSuite.cases(2287L, 40).traverse_ { (windows, inputs) =>
+      sameEverywhere(
+        KStream(Named("read-p"), in, text, text).groupByKey(text, text).windowedBy(windows).count(Named("count-p"), Store("counts"))
+          .suppress(Suppressed.untilWindowCloses("final")).toStream(Named("to-stream-p"))
+          .to(Named("write-p"), out, Windowed.timeSerde(text, 10.seconds), count),
+        _.stream[String, String]("in").groupByKey
+          .windowedBy(JavaTimeWindows.ofSizeAndGrace(Duration.ofSeconds(10), Duration.ofMillis(windows.graceMillis)).advanceBy(Duration.ofMillis(
+            windows.advanceMillis
+          ))).count(Materialized.as("counts").withKeySerde(Serdes.String).withValueSerde(Serdes.Long))
+          .suppress(JavaSuppressed.untilWindowCloses(BufferConfig.unbounded()).withName("final")).toStream
+          .to("out", Produced.`with`(windowedSerde(10000L), Serdes.Long)),
+        inputs.zipWithIndex.map { case ((key, timestamp), index) => (key, index.toString, timestamp) },
+        wrote = None
+      )
+    }
+
   test("final results of sliding windows go on as Java's do"):
     sameEverywhere(
       KStream(Named("read-16"), in, text, text).groupByKey(text, text).windowedBy(sliding).count(Named("count-7"), Store("counts"))
@@ -505,6 +575,19 @@ final class WindowGoldenSuite extends CatsEffectSuite:
         .to("out", Produced.`with`(WindowedSerdes.sessionWindowedSerdeFrom(classOf[String]), Serdes.Long)),
       sessioned
     )
+
+  test("a table's changes held for the time limits and records the join properties generate go on as Java's do"):
+    JoinPropertiesSuite.limitedCases(8803L, 40).traverse_ { (limit, events) =>
+      sameFrom(
+        KTable(Named("users"), Topic.from("users").orFail, text, text, Store("users")).suppress(Suppressed.untilTimeLimit("calm", limit.millis))
+          .toStream(Named("changes")).to(Named("write"), out, text, text.option),
+        builder =>
+          javaUsers(builder).suppress(JavaSuppressed.untilTimeLimit(Duration.ofMillis(limit), BufferConfig.unbounded()).withName("calm")).toStream
+            .to("out"),
+        events.map(event => (event.topic, event.key.orNull, event.value.orNull, event.timestamp)),
+        None
+      )
+    }
 
   test("a table's changes held for a time limit go on as Java's do, each key's latest once the limit has passed since its first"):
     sameEverywhere(
@@ -648,6 +731,32 @@ final class WindowGoldenSuite extends CatsEffectSuite:
       ordering
     )
 
+  /** The cases `JoinPropertiesSuite` generates, as records of each topic, so that its model is held to Java's rules. */
+  private def generated(seed: Long, one: String, other: String, bare: Set[String]): List[List[(String, String, String, Long)]] =
+    JoinPropertiesSuite.cases(seed, 40, one, other, bare).map(_.map(event => (event.topic, event.key.orNull, event.value.orNull, event.timestamp)))
+
+  test("a stream joined and left joined with a table writes what Java's joins do for the records the join properties generate"):
+    generated(3301L, "orders", "users", Set("users")).traverse_ { inputs =>
+      val orders = KStream(Named("orders"), Topic.from("orders").orFail, text, text.option)
+      sameFrom(
+        orders
+          .join(Named("join"), KTable(Named("users"), Topic.from("users").orFail, text, text, Store("users")))((o, u) => s"${o.getOrElse("?")}:$u")
+          .to(Named("write"), out, text, text),
+        builder => builder.stream[String, String]("orders").join(javaUsers(builder), (o: String, u: String) => s"$o:$u").to("out"),
+        inputs,
+        wrote = None
+      ) >> sameFrom(
+        orders.leftJoin(Named("join"), KTable(Named("users"), Topic.from("users").orFail, text, text, Store("users")))((o, u) =>
+          s"${o.getOrElse("?")}:${u.getOrElse("-")}"
+        ).to(Named("write"), out, text, text),
+        builder =>
+          builder.stream[String, String]("orders").leftJoin(javaUsers(builder), (o: String, u: String) => s"$o:${Option(u).getOrElse("-")}")
+            .to("out"),
+        inputs,
+        wrote = None
+      )
+    }
+
   test("a stream whose key changed is joined through its repartition topic as Java's is"):
     sameFrom(
       KStream(Named("orders"), Topic.from("orders").orFail, text, text).selectKey(Named("select-key-1"))((_, v) => if v < "o4" then "u1" else "u2")
@@ -743,6 +852,16 @@ final class WindowGoldenSuite extends CatsEffectSuite:
       builder => javaTable(builder, "left", "lefts").outerJoin(javaTable(builder, "right", "rights"), either).toStream.to("out"),
       tabling
     )
+
+  test("two tables joined, left joined and outer joined write what Java's joins do for the records the join properties generate"):
+    generated(4409L, "left", "right", Set("left", "right")).traverse_ { inputs =>
+      def ours(joined: KTable.Of[IO, String, String, Option]) = joined.toStream(Named("changes")).to(Named("write"), out, text, text.option)
+      def theirs(join: (JavaTable[String, String], JavaTable[String, String]) => JavaTable[String, String])(builder: StreamsBuilder) =
+        join(javaTable(builder, "left", "lefts"), javaTable(builder, "right", "rights")).toStream.to("out")
+      sameFrom(ours(lefts.join(Named("join"), rights)((a, b) => s"$a+$b")), theirs(_.join(_, (a: String, b: String) => s"$a+$b")), inputs, None) >>
+        sameFrom(ours(lefts.leftJoin(Named("join"), rights)((a, b) => either(a, b.orNull))), theirs(_.leftJoin(_, either)), inputs, None) >>
+        sameFrom(ours(lefts.outerJoin(Named("join"), rights)(ior)), theirs(_.outerJoin(_, either)), inputs, None)
+    }
 
   for (kind, ours, java) <-
       List[(String, KTable.Of[IO, String, String, Option] => KTable.Of[IO, String, String, Option], JavaJoin)](
@@ -949,6 +1068,38 @@ final class WindowGoldenSuite extends CatsEffectSuite:
           .outerJoin(builder.stream[String, String]("right"), (a: String, b: String) => either(a, b), javaWithin, javaPaired).to("out"),
       streaming
     )
+
+  test("two streams joined, left joined and outer joined write what Java's joins do for the windows and records the join properties generate"):
+    JoinPropertiesSuite.windowedCases(5501L, 40).traverse_ { (windows, events) =>
+      val inputs = events.map(event => (event.topic, event.key.orNull, event.value.orNull, event.timestamp))
+      val java   =
+        JavaJoinWindows.ofTimeDifferenceAndGrace(Duration.ofMillis(windows.beforeMillis), Duration.ofMillis(windows.graceMillis))
+          .after(Duration.ofMillis(windows.afterMillis))
+      def theirs(
+          build: (
+              org.apache.kafka.streams.kstream.KStream[String, String],
+              org.apache.kafka.streams.kstream.KStream[String, String]
+          ) => org.apache.kafka.streams.kstream.KStream[String, String]
+      )(builder: StreamsBuilder) = build(builder.stream[String, String]("left"), builder.stream[String, String]("right")).to("out")
+      sameFrom(
+        leftStream.join(Named("pairs"), rightStream, windows, Store("pairs"), text, text, text)((a, b) => s"$a+$b")
+          .to(Named("write"), out, text, text),
+        theirs(_.join(_, (a: String, b: String) => s"$a+$b", java, javaPaired)),
+        inputs,
+        None
+      ) >> sameFrom(
+        leftStream.leftJoin(Named("pairs"), rightStream, windows, Store("pairs"), text, text, text)((a, b) => either(a, b.orNull))
+          .to(Named("write"), out, text, text),
+        theirs(_.leftJoin(_, (a: String, b: String) => either(a, b), java, javaPaired)),
+        inputs,
+        None
+      ) >> sameFrom(
+        leftStream.outerJoin(Named("pairs"), rightStream, windows, Store("pairs"), text, text, text)(ior).to(Named("write"), out, text, text),
+        theirs(_.outerJoin(_, (a: String, b: String) => either(a, b), java, javaPaired)),
+        inputs,
+        None
+      )
+    }
 
   // Records matching nothing, held and then looked for, 600 ms apart by the wall clock, five seconds of window and two of grace: a look that ends
   // once both sides hold a record whose window is open, a look the wall clock holds back as within a second of the last, a record whose window

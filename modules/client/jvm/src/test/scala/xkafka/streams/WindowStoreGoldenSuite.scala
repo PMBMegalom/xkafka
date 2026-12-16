@@ -201,6 +201,10 @@ final class WindowStoreGoldenSuite extends CatsEffectSuite:
       "reverse:a:z:0:100000"
     )
 
+  test("reads and writes in the scripts the store properties generate give what Java's store gives, and reach the changelog as Java's do"):
+    StorePropertiesSuite.windowScripts(9902L, 40)
+      .traverse_((retention, script, _) => same(script, size = StorePropertiesSuite.WindowSize.millis, retention = retention.millis))
+
   test("reads go by window start and then key bytes, both ways, with each window's end, whatever order the writes came in"):
     same(
       List(

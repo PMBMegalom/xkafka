@@ -192,6 +192,9 @@ final class SessionStoreGoldenSuite extends CatsEffectSuite:
       "ending:0:100000"
     )
 
+  test("reads and writes in the scripts the store properties generate give what Java's store gives, and reach the changelog as Java's do"):
+    StorePropertiesSuite.sessionScripts(9903L, 40).traverse_((retention, script, _) => same(script, retention.millis))
+
   test("reads go by end, then key bytes, then the latest start, both ways, whatever order the writes came in"):
     same(
       List(
