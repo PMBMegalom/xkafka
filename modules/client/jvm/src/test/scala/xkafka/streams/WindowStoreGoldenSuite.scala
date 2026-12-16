@@ -221,6 +221,8 @@ final class WindowStoreGoldenSuite extends CatsEffectSuite:
         "fetch:a:1000:1000",
         "fetch:a:1001:5000",
         "fetch:b:0:1999",
+        "fetch:b:3000:1000",
+        "reverseFetch:b:3000:1000",
         "fetchAll:2000:3000",
         "reverseFetchAll:2000:3000",
         "fetchAll:3000:2000",
