@@ -90,7 +90,9 @@ reads many keys with `all`, `range`, `prefixScan`, `reverseAll` and
 
 Those reads follow the order of the keys' serialized bytes, which is not always
 the order of the keys themselves. A number written as text, for example, sorts
-`"10"` before `"9"`.
+`"10"` before `"9"`. Both ends of a `range` are included, and a range whose first
+key comes after its last in that order finds nothing, so `range("10", "9")`
+finds both keys while `range("9", "10")` finds neither.
 
 Your code reads what it has written straight away. The writes are saved at
 each commit, along with the records you returned and the offsets read, to a topic
@@ -147,7 +149,8 @@ def repeatedFailures(input: Topic, output: Topic): Pipeline[IO] =
 | Every key between two starts | `fetchAll(from, to)`, `reverseFetchAll` | each `Windowed` key and value |
 | Everything | `all`, `reverseAll` | each `Windowed` key and value |
 
-Both ends of a range are included. Reads over several keys go by window start, then
+Both ends of a range are included, and a range the wrong way round, of keys or of
+starts, finds nothing. Reads over several keys go by window start, then
 by the order of the keys' serialized bytes, and the `reverse` reads give the exact
 opposite order. `delete(key, start)` removes one window.
 

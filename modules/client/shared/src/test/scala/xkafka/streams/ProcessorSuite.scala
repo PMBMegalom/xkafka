@@ -169,6 +169,22 @@ final class ProcessorSuite extends CatsEffectSuite:
         )
       )
 
+  // The example in the docs: numbers written as text, which sort by their bytes, so "10" before "9".
+  test("a range goes by the keys' bytes, so one from \"10\" to \"9\" finds both and one from \"9\" to \"10\" finds neither"):
+    val store = KeyValueStore.of(Store("kept"), text, text)
+    IO.ref(List.empty[List[String]]).flatMap: seen =>
+      val ranging =
+        Processor.withStore(store): (kept: KeyValueStore[IO, String, String]) =>
+          Processor.onRecord: (_: Record[String, String]) =>
+            def note(entries: fs2.Stream[IO, (String, String)]) = entries.map(_._1).compile.toList.flatMap(keys => seen.update(_ :+ keys))
+            (kept.put("9", "v") *> kept.put("10", "v") *> note(kept.range("10", "9")) *> note(kept.range("9", "10")))
+              .as(List.empty[Record[String, String]])
+      for
+        task  <- taskOf(pipeline(ranging, text, text))
+        _     <- task.process(TaskState.empty, input("k", "v"), 0L)
+        found <- seen.get
+      yield assertEquals(found, List(List("10", "9"), Nil))
+
   test("putIfAbsent writes only over nothing and delete removes, each giving what the key held"):
     val store    = KeyValueStore.of(Store("kept"), text, text)
     val checking =
