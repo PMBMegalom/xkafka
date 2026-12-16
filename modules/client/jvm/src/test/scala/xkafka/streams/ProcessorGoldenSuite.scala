@@ -79,7 +79,8 @@ final class ProcessorGoldenSuite extends CatsEffectSuite:
   /** The output and changelog records and store contents Java writes, with its description. */
   private def theirs(
       build: StreamsBuilder => Unit,
-      stores: List[String]
+      stores: List[String],
+      inputs: List[Input] = inputs
   ): (Map[String, Vector[Output]], Map[String, Map[String, (Vector[Byte], Long)]], String) =
     val properties = Properties()
     properties.put(StreamsConfig.APPLICATION_ID_CONFIG, "app")
@@ -251,6 +252,48 @@ final class ProcessorGoldenSuite extends CatsEffectSuite:
       ,
       List("kept")
     )
+
+  // The scripts `StorePropertiesSuite` holds our store to its model with on every platform, here run through Java's store, so that the model is held
+  // to Java's.
+  test("Java's key-value store gives back what the store properties' model does for the scripts they generate"):
+    StorePropertiesSuite.keyValueScripts(9901L, 40).foreach: (script, _) =>
+      val handler: ProcessorSupplier[String, String, String, String] =
+        () =>
+          new JavaProcessor[String, String, String, String]:
+            private val context                                               = AtomicReference[ProcessorContext[String, String]]()
+            override def init(opened: ProcessorContext[String, String]): Unit = context.set(opened)
+            override def process(record: JavaRecord[String, String]): Unit    =
+              val kept = context.get.getStateStore[JavaStore[String, String]]("kept")
+              def listed(found: org.apache.kafka.streams.state.KeyValueIterator[String, String]) =
+                try found.asScala.toList.map(entry => s"${entry.key}=${entry.value}").mkString(",")
+                finally found.close()
+              val result =
+                record.value.split(':').toList match
+                  case List("put", key, value)         => kept.put(key, value); "put"
+                  case List("delete", key)             => s"deleted ${Option(kept.delete(key)).getOrElse("none")}"
+                  case List("putIfAbsent", key, value) => s"absent ${Option(kept.putIfAbsent(key, value)).getOrElse("none")}"
+                  case List("get", key)                => Option(kept.get(key)).getOrElse("none")
+                  case List("range", from, to)         => listed(kept.range(from, to))
+                  case List("reverseRange", from, to)  => listed(kept.reverseRange(from, to))
+                  case List("all")                     => listed(kept.all)
+                  case List("reverseAll")              => listed(kept.reverseAll)
+                  case List("prefix", prefix)          => listed(kept.prefixScan[StringSerializer, String](prefix, StringSerializer()))
+                  case other                           => throw new IllegalArgumentException(s"no such command: $other")
+              context.get.forward(record.withValue(result))
+      val (written, _, _) =
+        theirs(
+          builder =>
+            builder.addStateStore(Stores.keyValueStoreBuilder(Stores.inMemoryKeyValueStore("kept"), Serdes.String, Serdes.String).withCachingDisabled)
+            builder.stream[String, String]("in").process[String, String](handler, "kept").to("out")
+          ,
+          Nil,
+          script.zipWithIndex.map((command, index) => Input("k", command, index.toLong, Nil))
+        )
+      assertEquals(
+        written("out").map(_.value.map(v => String(v.toArray, "UTF-8")).getOrElse("")).toList,
+        StorePropertiesSuite.keyValue(script),
+        s"script $script"
+      )
 
   test("two processors sharing a store are one sub-topology, described and numbered as Java's are"):
     val store                                                  = KeyValueStore.of(Store("kept"), text, bytes)
