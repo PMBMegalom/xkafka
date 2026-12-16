@@ -785,7 +785,11 @@ private[xkafka] final class Task[F[_]](
     (changelogOf(side.own), changelogOf(side.other), shared.traverse(name => changelogOf(name).map(name -> _))).tupled.flatMap:
       (own, other, sharing) =>
         join.key.serializer.serialize(own, record.headers, record.key).flatMap:
-          case None        => F.pure((ticked, if side.outer then alone else Vector.empty, Vector.empty))
+          case None => F.pure((ticked, if side.outer && !Task.absent(record.value) then alone else Vector.empty, Vector.empty))
+          // A record without a value joins nothing, but still goes in its side's window store, which moves the store's clock and logs it, as
+          // Java's window processor puts it before its join processor skips it.
+          case Some(bytes) if Task.absent(record.value) =>
+            windowJoinPut(ticked, side, own, retention, bytes, record).map((after, put) => (after, Vector.empty, Vector(put)))
           case Some(bytes) =>
             val from    = math.max(0L, timestamp - side.before)
             val to      = math.max(0L, timestamp + side.after)
@@ -990,6 +994,10 @@ private[xkafka] final class Task[F[_]](
   ): F[(TaskState, Vector[Travelling[K2, V2]], Vector[TaskOutput])] =
     def passing(records: Vector[Travelling[K2, V2]]) = F.pure((state, records, Vector.empty[TaskOutput]))
     step match
+      // Java drops a record whose value is null at its stream aggregations, sliding windows and joins with tables, which here is a value of None, as
+      // `.option` reads a record without a value; its time and session windows aggregate one.
+      case _: (Step.Aggregate[?, ?, ?, ?] | Step.SlidingAggregate[?, ?, ?, ?] | Step.Join[?, ?, ?, ?, ?] | Step.GlobalJoin[?, ?, ?, ?, ?, ?])
+          if Task.absent(record.value) => passing(Vector.empty)
       // `passed` gives what these give, and `pushed` asks it first.
       case pure @ (Step.Filter(_) | Step.Map(_) | Step.MapValues(_) | Step.FlatMapValues(_) | Step.FlatMap(_) | Step.RecordFilter(_) | Step
             .RecordMap(_, _) | Step.ToStream() | Step.TableGroupBy(_)) => passed(pure, record, state)
@@ -2060,3 +2068,6 @@ private[xkafka] object Task:
     * `emit.interval.ms.kstreams.windowed.aggregation`, an internal setting of a second.
     */
   val EmitIntervalMillis: Long = 1000L
+
+  /** Whether `value` is what Java's null value is here: none, as `.option` reads a record without a value. */
+  def absent(value: Any): Boolean = value == None

@@ -176,6 +176,40 @@ final class GlobalTableGoldenSuite extends CatsEffectSuite:
       List("out")
     )
 
+  test("a join and a left join drop a record without a value, read as None as Java reads it as null, as Java's do"):
+    val inputs =
+      List(
+        Input("users", Some("alice"), Some("Alice"), 500L),
+        Input("orders", Some("o1"), Some("x"), 1000L),
+        Input("orders", Some("o2"), None, 2000L),
+        Input("orders", Some("o3"), Some("y"), 3000L)
+      )
+    val optional = KStream(Named("orders"), topic("orders"), text, text.option)
+    same(
+      optional.join(Named("named"), users)((_, _) => "alice")((order, user) => s"${order.getOrElse("?")} for $user")
+        .to(Named("write"), topic("out"), text, text),
+      builder =>
+        val table = javaUsers(builder)
+        javaOrders(builder).join(table, (_, _) => "alice", (order: String, user: String) => s"$order for $user", JavaNamed.as("named")).to("out", to)
+      ,
+      List("out"),
+      inputs
+    ) >> same(
+      optional.leftJoin(Named("named"), users)((_, _) => "alice")((order, user) => s"${order.getOrElse("?")} for ${user.getOrElse("no one")}")
+        .to(Named("write"), topic("out"), text, text),
+      builder =>
+        val table = javaUsers(builder)
+        javaOrders(builder).leftJoin(
+          table,
+          (_, _) => "alice",
+          (order: String, user: String) => s"$order for ${Option(user).getOrElse("no one")}",
+          JavaNamed.as("named")
+        ).to("out", to)
+      ,
+      List("out"),
+      inputs
+    )
+
   test("a left join passes none where the table holds no value, as Java's does"):
     same(
       orders.leftJoin(Named("named"), users)((_, user) => user)((order, user) => s"$order for ${user.getOrElse("no one")}")

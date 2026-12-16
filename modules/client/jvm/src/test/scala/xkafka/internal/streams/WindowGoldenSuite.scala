@@ -1531,6 +1531,141 @@ final class WindowGoldenSuite extends CatsEffectSuite:
         wrote = Some(false)
       ) *> seen.get.map(all => assertEquals(all.toList, javaSeen.toList))
 
+  // Records without a value, read as None through `.option`, as Java reads them as null: the steps Java drops a null value at drop them, and the
+  // time and session windows, which Java aggregates a null value in, aggregate them.
+  private val valueless =
+    List(
+      ("in", "k1", "a", 1000L),
+      ("in", "k1", null, 2000L),
+      ("in", "k2", null, 3000L),
+      ("in", "k1", "b", 4000L),
+      ("in", "k2", "c", 12000L),
+      ("in", "k1", null, 13000L),
+      ("in", "k2", null, 30000L),
+      ("in", "k1", "d", 31000L)
+    )
+
+  private def optional = KStream(Named("read-n"), in, text, text.option)
+
+  private def shownOr(value: Option[String]) = value.getOrElse("?")
+
+  test("counting and reducing drop a record without a value, as Java's do"):
+    sameFrom(
+      optional.groupByKey(text, text.option).count(Named("count-n"), Store("counts")).toStream(Named("to-stream-n"))
+        .to(Named("write-n"), out, text, count),
+      _.stream[String, String]("in").groupByKey.count(counted("counts")).toStream.to("out", Produced.`with`(Serdes.String, Serdes.Long)),
+      valueless
+    ) >> sameFrom(
+      optional.groupByKey(text, text.option).reduce(Named("reduce-n"), Store("joined"))((a, b) => Some(shownOr(a) + shownOr(b)))
+        .toStream(Named("to-stream-n")).to(Named("write-n"), out, text, text.option),
+      _.stream[String, String]("in").groupByKey.reduce((a, b) => a + b, Materialized.as("joined")).toStream.to("out"),
+      valueless
+    )
+
+  test("counting in tumbling windows and in sessions counts a record without a value, as Java's do"):
+    sameFrom(
+      optional.groupByKey(text, text.option).windowedBy(tumbling).count(Named("count-n"), Store("counts")).toStream(Named("to-stream-n"))
+        .to(Named("write-n"), out, Windowed.timeSerde(text, 10.seconds), count),
+      _.stream[String, String]("in").groupByKey.windowedBy(javaWindows(10000L))
+        .count(Materialized.as("counts").withKeySerde(Serdes.String).withValueSerde(Serdes.Long)).toStream
+        .to("out", Produced.`with`(windowedSerde(10000L), Serdes.Long)),
+      valueless
+    ) >> sameFrom(
+      optional.groupByKey(text, text.option).windowedBy(sessions).count(Named("count-n"), Store("counts")).toStream(Named("to-stream-n"))
+        .to(Named("write-n"), out, Windowed.sessionSerde(text), count.option),
+      _.stream[String, String]("in").groupByKey.windowedBy(javaSessions)
+        .count(Materialized.as("counts").withKeySerde(Serdes.String).withValueSerde(Serdes.Long)).toStream
+        .to("out", Produced.`with`(WindowedSerdes.sessionWindowedSerdeFrom(classOf[String]), Serdes.Long)),
+      valueless
+    )
+
+  test("counting in sliding windows drops a record without a value, as Java's does"):
+    sameFrom(
+      optional.groupByKey(text, text.option).windowedBy(sliding).count(Named("count-n"), Store("counts")).toStream(Named("to-stream-n"))
+        .to(Named("write-n"), out, Windowed.timeSerde(text, 5.seconds), count),
+      _.stream[String, String]("in").groupByKey.windowedBy(javaSliding)
+        .count(Materialized.as("counts").withKeySerde(Serdes.String).withValueSerde(Serdes.Long)).toStream
+        .to("out", Produced.`with`(WindowedSerdes.timeWindowedSerdeFrom(classOf[String], 5000L), Serdes.Long)),
+      valueless
+    )
+
+  test("a stream joined and left joined with a table drops a record without a value, as Java's joins do"):
+    val ordered =
+      valueless.map((_, key, value, at) => ("orders", key, value, at)) ++ List(("users", "k1", "ann", 500L), ("users", "k2", "bob", 2500L))
+    val inputs = ordered.sortBy(_._4)
+    val orders = KStream(Named("orders"), Topic.from("orders").orFail, text, text.option)
+    val table  = KTable(Named("users"), Topic.from("users").orFail, text, text, Store("users"))
+    sameFrom(
+      orders.join(Named("join-n"), table)((o, u) => s"${shownOr(o)}:$u").to(Named("write-n"), out, text, text),
+      builder => builder.stream[String, String]("orders").join(javaUsers(builder), (o: String, u: String) => s"$o:$u").to("out"),
+      inputs
+    ) >> sameFrom(
+      orders.leftJoin(Named("join-n"), table)((o, u) => s"${shownOr(o)}:${u.getOrElse("-")}").to(Named("write-n"), out, text, text),
+      builder =>
+        builder.stream[String, String]("orders").leftJoin(javaUsers(builder), (o: String, u: String) => s"$o:${Option(u).getOrElse("-")}").to("out"),
+      inputs
+    )
+
+  test("two streams joined, left joined and outer joined drop a record without a value, which still moves the stream time and its store's clock"):
+    val inputs =
+      List(
+        ("left", "k", "a", 1000L),
+        ("right", "k", null, 1500L),
+        ("left", "k", null, 2000L),
+        ("right", "k", "b", 2500L),
+        ("left", "k", null, 20000L),
+        ("right", "k", "c", 21000L),
+        ("left", "k", "d", 40000L)
+      )
+    val lefts  = KStream(Named("left"), Topic.from("left").orFail, text, text.option)
+    val rights = KStream(Named("right"), Topic.from("right").orFail, text, text.option)
+    def javaJoined(
+        build: (
+            org.apache.kafka.streams.kstream.KStream[String, String],
+            org.apache.kafka.streams.kstream.KStream[String, String]
+        ) => org.apache.kafka.streams.kstream.KStream[String, String]
+    )(builder: StreamsBuilder) = build(builder.stream[String, String]("left"), builder.stream[String, String]("right")).to("out")
+    sameFrom(
+      lefts.join(Named("pairs"), rights, within, Store("pairs"), text, text.option, text.option)((a, b) => s"${shownOr(a)}+${shownOr(b)}")
+        .to(Named("write-n"), out, text, text),
+      javaJoined(_.join(_, (a: String, b: String) => s"$a+$b", javaWithin, javaPaired)),
+      inputs
+    ) >> sameFrom(
+      lefts
+        .leftJoin(Named("pairs"), rights, within, Store("pairs"), text, text.option, text.option)((a, b) => s"${shownOr(a)}+${b.fold("-")(shownOr)}")
+        .to(Named("write-n"), out, text, text),
+      javaJoined(_.leftJoin(_, (a: String, b: String) => either(a, b), javaWithin, javaPaired)),
+      inputs
+    ) >> sameFrom(
+      lefts.outerJoin(Named("pairs"), rights, within, Store("pairs"), text, text.option, text.option)(both =>
+        s"${both.left.fold("-")(shownOr)}+${both.right.fold("-")(shownOr)}"
+      ).to(Named("write-n"), out, text, text),
+      javaJoined(_.outerJoin(_, (a: String, b: String) => either(a, b), javaWithin, javaPaired)),
+      inputs
+    )
+
+  test("a record with neither a key nor a value goes nowhere, even from a side whose records matching nothing go on alone, as in Java"):
+    val bare = streaming.take(4) ++ List(("left", null, null, 2600L), ("right", null, null, 2700L), ("left", null, "a-", 2800L)) ++ streaming.drop(4)
+    def stream(topic: String)        = KStream(Named(topic), Topic.from(topic).orFail, text.option, text.option)
+    def shown(value: Option[String]) = value.getOrElse("?")
+    sameFrom(
+      stream("left").leftJoin(Named("pairs"), stream("right"), within, Store("pairs"), text.option, text.option, text.option)((a, b) =>
+        s"${shown(a)}+${b.fold("-")(shown)}"
+      ).to(Named("write-n"), out, text.option, text),
+      builder =>
+        builder.stream[String, String]("left")
+          .leftJoin(builder.stream[String, String]("right"), (a: String, b: String) => either(a, b), javaWithin, javaPaired).to("out"),
+      bare
+    ) >> sameFrom(
+      stream("left").outerJoin(Named("pairs"), stream("right"), within, Store("pairs"), text.option, text.option, text.option)(both =>
+        s"${both.left.fold("-")(shown)}+${both.right.fold("-")(shown)}"
+      ).to(Named("write-n"), out, text.option, text),
+      builder =>
+        builder.stream[String, String]("left")
+          .outerJoin(builder.stream[String, String]("right"), (a: String, b: String) => either(a, b), javaWithin, javaPaired).to("out"),
+      bare
+    )
+
   test("print writes each record as Java's print does, under its label, or the name of the step before"):
     final class Lines(lines: Ref[IO, Vector[String]]) extends cats.effect.std.Console[IO]:
       def readLineWithCharset(charset: java.nio.charset.Charset): IO[String] = IO.raiseError(new UnsupportedOperationException)
