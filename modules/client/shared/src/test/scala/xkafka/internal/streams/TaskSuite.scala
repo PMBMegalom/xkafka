@@ -31,7 +31,7 @@ import cats.syntax.all.*
 import fs2.Chunk
 import munit.CatsEffectSuite
 import xkafka.Serde
-import xkafka.streams.{JoinWindows, KStream, KTable, Named, Pipeline, Store, TimeWindows, Topology, Windowed}
+import xkafka.streams.{JoinWindows, KStream, KTable, Named, Pipeline, SlidingWindows, Store, TimeWindows, Topology, Windowed}
 
 /** What a task writes to its changelogs and keeps between records, on every platform. */
 final class TaskSuite extends CatsEffectSuite:
@@ -230,3 +230,65 @@ final class TaskSuite extends CatsEffectSuite:
       val logged = written.filter(_.topic.value == "app-joined-changelog").map(record => (record.value.isDefined, record.timestamp))
       assertEquals(logged, Vector((true, 1000L), (true, 2000L), (true, 2000L), (false, 3000L)))
       assertEquals(state.store("joined"), StoreContents.empty)
+
+  // Java drops a record whose value is null at its stream aggregations, sliding windows and joins with tables and streams, and aggregates one in its
+  // time and session windows; here such a value is None, as `.option` reads a record without one.
+  test("a value of None is dropped by counting, sliding windows and joins, counted in time windows, and still logged by a stream join's store"):
+    val optional                                             = KStream(Named("read-n"), in, text, text.option)
+    def run(pipeline: Pipeline[IO], inputs: List[TaskInput]) =
+      Task.inMemory[IO]("app", Topology.of(pipeline).orFail.subtopologies.head, 0).flatMap: running =>
+        inputs.foldLeftM((TaskState.empty, Vector.empty[TaskOutput]))((done, input) =>
+          running.process(done._1, input, 0L).map((after, written) => (after, done._2 ++ written))
+        ).map(_._2)
+    def counts(written: Vector[TaskOutput]) = written.filter(_.topic == out).flatMap(_.value).map(v => java.nio.ByteBuffer.wrap(v.toArray).getLong)
+    def texts(written: Vector[TaskOutput])  = written.filter(_.topic == out).flatMap(_.value).map(v => String(v.toArray))
+    val valueless                           =
+      List(
+        TaskInput(bytes("k"), bytes("a"), 1000L, Headers.empty),
+        TaskInput(bytes("k"), None, 2000L, Headers.empty),
+        TaskInput(bytes("k"), bytes("b"), 3000L, Headers.empty)
+      )
+    val counted =
+      optional.groupByKey(text, text.option).count(Named("count-n"), Store("counts")).toStream(Named("ts-n")).to(Named("write-n"), out, text, count)
+    val windowed =
+      optional.groupByKey(text, text.option).windowedBy(TimeWindows.tumbling(10.seconds, grace = 0.seconds)).count(Named("count-n"), Store("counts"))
+        .toStream(Named("ts-n")).to(Named("write-n"), out, Windowed.timeSerde(text, 10.seconds), count)
+    val sliding =
+      optional.groupByKey(text, text.option).windowedBy(SlidingWindows(5.seconds, grace = 0.seconds)).count(Named("count-n"), Store("counts"))
+        .toStream(Named("ts-n")).to(Named("write-n"), out, Windowed.timeSerde(text, 5.seconds), count)
+    val orders = KStream(Named("orders"), Topic.from("orders").orFail, text, text.option)
+    val tabled =
+      orders.leftJoin(Named("join-n"), KTable(Named("users"), Topic.from("users").orFail, text, text, Store("users")))((o, u) =>
+        s"${o.getOrElse("?")}:${u.getOrElse("-")}"
+      ).to(Named("write-n"), out, text, text)
+    val ordering =
+      List(
+        TaskInput(bytes("k"), bytes("ann"), 500L, Headers.empty, "users"),
+        TaskInput(bytes("k"), bytes("a"), 1000L, Headers.empty, "orders"),
+        TaskInput(bytes("k"), None, 2000L, Headers.empty, "orders")
+      )
+    val paired =
+      KStream(Named("left"), Topic.from("left").orFail, text, text.option).join(
+        Named("pairs"),
+        KStream(Named("right"), Topic.from("right").orFail, text, text.option),
+        JoinWindows(5.seconds, grace = 1.second),
+        Store("pairs"),
+        text,
+        text.option,
+        text.option
+      )((a, b) => s"${a.getOrElse("?")}+${b.getOrElse("?")}").to(Named("write-n"), out, text, text)
+    val pairing = List(TaskInput(bytes("k"), bytes("a"), 1000L, Headers.empty, "left"), TaskInput(bytes("k"), None, 1500L, Headers.empty, "right"))
+    for
+      plain     <- run(counted, valueless)
+      inWindows <- run(windowed, valueless)
+      slid      <- run(sliding, valueless)
+      joined    <- run(tabled, ordering)
+      pairs     <- run(paired, pairing)
+    yield
+      assertEquals(counts(plain), Vector(1L, 2L))
+      assertEquals(counts(inWindows), Vector(1L, 2L, 3L))
+      // a at 1000 makes the window from 0; b at 3000 makes the window just after a, and adds to the one from 0; the record between counts nowhere.
+      assertEquals(counts(slid), Vector(1L, 1L, 2L))
+      assertEquals(texts(joined), Vector("a:ann"))
+      assertEquals(texts(pairs), Vector.empty)
+      assertEquals(pairs.filter(_.topic.value == "app-pairs-other-join-store-changelog").map(_.value.isDefined), Vector(false))

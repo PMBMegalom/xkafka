@@ -186,6 +186,31 @@ final class CogroupGoldenSuite extends CatsEffectSuite:
   test("two groups fold into one store, each record by its own group's function, writing what Java writes to the store's changelog and the output"):
     same(tableToOut(aggregated(two)), builder => javaToOut(javaTwo(builder)), List("out", changelog))
 
+  // Each group read as optional, so a record without a value reaches the fold as None, as Java's reaches it as null: Java's aggregation drops it,
+  // and its time windows fold it, which Java's string of a null shows as "null".
+  private def optional(name: String)                                                           = stream(name).groupByKey(text, text.option)
+  private def javaOptional(builder: StreamsBuilder, name: String): JavaGrouped[String, String] =
+    builder.stream[String, String](name, Consumed.as[String, String](name)).groupByKey(Grouped.`with`(s, s))
+  private val folding: (String, Option[String], String) => String = (_, v, total) => s"$total+${v.getOrElse("null")}"
+  private val javaFolding: Aggregator[String, String, String]     = (_, v, total) => s"$total+$v"
+
+  test("groups drop a record without a value, as Java's do, and their time windows fold it, as Java's do"):
+    same(
+      tableToOut(aggregated(optional("a").cogroup(folding).cogroup(optional("b"))(folding))),
+      builder => javaToOut(javaOptional(builder, "a").cogroup(javaFolding).cogroup(javaOptional(builder, "b"), javaFolding)),
+      List("out", changelog)
+    ) >> same(
+      optional("a").cogroup(folding).cogroup(optional("b"))(folding).windowedBy(TimeWindows.tumbling(10.seconds, grace = 2.seconds))
+        .withRetention(1.minute).aggregate(Named("co"), Store("kept"), text)("start").toStream(Named("changes"))
+        .to(Named("write"), topic("out"), windowedSerde, text),
+      builder =>
+        javaOptional(builder, "a").cogroup(javaFolding).cogroup(javaOptional(builder, "b"), javaFolding)
+          .windowedBy(JavaTimeWindows.ofSizeAndGrace(java.time.Duration.ofSeconds(10), java.time.Duration.ofSeconds(2)))
+          .aggregate(javaStart, JavaNamed.as("co"), kept.withRetention(java.time.Duration.ofMinutes(1))).toStream(JavaNamed.as("changes"))
+          .to("out", Produced.`with`(javaWindowed, s).withName("write")),
+      List("out", changelog)
+    )
+
   test("one group alone folds as Java's does"):
     same(
       tableToOut(aggregated(plain("a").cogroup(tagged))),

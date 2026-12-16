@@ -89,6 +89,14 @@ application both reads and writes. `Serde(serializer, deserializer)` makes one.
 and `Serde.bytes` write the same bytes as Java's `Serdes.String()`,
 `Serdes.Long()` and `Serdes.ByteArray()`.
 
+A value of `None` is what Java Streams calls a null value, and the steps that
+drop a record with a null value in Java drop it here too: `count`, `aggregate`
+and `reduce` of grouped records, sliding windows, and joins of a stream with a
+table, a global table or another stream. A stream joined with another still
+writes such a record to its store's changelog, as Java's does, without keeping
+or joining it. Time windows and sessions aggregate it, as Java's do. A serde
+without `.option` fails on a record without a value instead.
+
 Every step has a name, given as a `Named`: a pipeline's source, each step, and
 its `to`. Names label the program's steps in
 [its description](#describing-a-program). A step that keeps a store also takes the
