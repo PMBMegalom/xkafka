@@ -148,7 +148,7 @@ final class PartitionRecordsSuite extends CatsEffectSuite:
     for
       assignment <- Ref[IO].of(Set(firstPartition))
       input      <- Channel.unbounded[IO, CommittableConsumerRecord[IO, String, String]]
-      calls      <- Ref[IO].of(Vector.empty[String])
+      calls      <- SignallingRef[IO].of(Vector.empty[String])
       pausing =
         new PartitionPausing.Backend[IO]:
           override def pause(topicPartitions: Set[TopicPartition]): IO[Unit]  = calls.update(_ :+ s"pause $topicPartitions")
@@ -156,9 +156,9 @@ final class PartitionRecordsSuite extends CatsEffectSuite:
       // The partition's records are never read, so the first fills its queue.
       reading <- testConsumer(assignment, input, pausing).partitionedRecords(1).compile.drain.start
       _       <- input.send(record(firstPartition, 0L, "first")).void
-      _       <- IO.sleep(100.millis)
+      _       <- calls.waitUntil(_.nonEmpty).timeout(5.seconds)
       _       <- assignment.set(Set(secondPartition))
-      _       <- IO.sleep(100.millis)
+      _       <- calls.waitUntil(_.size > 1).timeout(5.seconds)
       made    <- calls.get
       _       <- reading.cancel
     yield assertEquals(made, Vector(s"pause ${Set(firstPartition)}", s"resume ${Set(firstPartition)}"))
@@ -167,14 +167,14 @@ final class PartitionRecordsSuite extends CatsEffectSuite:
     for
       assignment <- Ref[IO].of(Set(firstPartition))
       input      <- Channel.unbounded[IO, CommittableConsumerRecord[IO, String, String]]
-      calls      <- Ref[IO].of(Vector.empty[String])
+      calls      <- SignallingRef[IO].of(Vector.empty[String])
       pausing =
         new PartitionPausing.Backend[IO]:
           override def pause(topicPartitions: Set[TopicPartition]): IO[Unit]  = calls.update(_ :+ s"pause $topicPartitions")
           override def resume(topicPartitions: Set[TopicPartition]): IO[Unit] = calls.update(_ :+ s"resume $topicPartitions")
       reading <- testConsumer(assignment, input, pausing).partitionedRecords(1).compile.drain.start
       _       <- input.send(record(firstPartition, 0L, "first")).void
-      _       <- IO.sleep(100.millis)
+      _       <- calls.waitUntil(_.nonEmpty).timeout(5.seconds)
       _       <- reading.cancel
       made    <- calls.get
     yield assertEquals(made, Vector(s"pause ${Set(firstPartition)}", s"resume ${Set(firstPartition)}"))
@@ -183,7 +183,7 @@ final class PartitionRecordsSuite extends CatsEffectSuite:
     for
       assignment   <- Ref[IO].of(Set(firstPartition))
       input        <- Channel.unbounded[IO, CommittableConsumerRecord[IO, String, String]]
-      calls        <- Ref[IO].of(Vector.empty[String])
+      calls        <- SignallingRef[IO].of(Vector.empty[String])
       pauseStarted <- Deferred[IO, Unit]
       allowPause   <- Deferred[IO, Unit]
       pausing =
@@ -197,7 +197,7 @@ final class PartitionRecordsSuite extends CatsEffectSuite:
       _       <- assignment.set(Set(secondPartition))
       _       <- IO.sleep(100.millis)
       _       <- allowPause.complete(())
-      _       <- IO.sleep(100.millis)
+      _       <- calls.waitUntil(_.size > 1).timeout(5.seconds)
       made    <- calls.get
       _       <- reading.cancel
     yield assertEquals(made, Vector("pause", "resume"))
@@ -206,16 +206,17 @@ final class PartitionRecordsSuite extends CatsEffectSuite:
     for
       assignment <- Ref[IO].of(Set(firstPartition, secondPartition))
       input      <- Channel.unbounded[IO, CommittableConsumerRecord[IO, String, String]]
+      paused     <- SignallingRef[IO].of(Set.empty[TopicPartition])
       calls      <- Ref[IO].of(Vector.empty[TopicPartition])
       pausing =
         new PartitionPausing.Backend[IO]:
-          override def pause(topicPartitions: Set[TopicPartition]): IO[Unit]  = IO.unit
+          override def pause(topicPartitions: Set[TopicPartition]): IO[Unit]  = paused.update(_ ++ topicPartitions)
           override def resume(topicPartitions: Set[TopicPartition]): IO[Unit] =
             calls.update(_ ++ topicPartitions) >> IO.raiseWhen(topicPartitions.contains(firstPartition))(new RuntimeException("resume failed"))
       reading <- testConsumer(assignment, input, pausing).partitionedRecords(1).compile.drain.attempt.start
       _       <- input.send(record(firstPartition, 0L, "first")).void
       _       <- input.send(record(secondPartition, 0L, "second")).void
-      _       <- IO.sleep(100.millis)
+      _       <- paused.waitUntil(_.size == 2).timeout(5.seconds)
       _       <- assignment.set(Set.empty)
       ended   <- reading.joinWithNever.timeout(5.seconds)
       made    <- calls.get
