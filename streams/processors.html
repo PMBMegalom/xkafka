@@ -199,7 +199,9 @@
         <code>reverseRange</code>, which give an <code>fs2.Stream</code>.</p>
         <p>Those reads follow the order of the keys&#39; serialized bytes, which is not always
         the order of the keys themselves. A number written as text, for example, sorts
-        <code>&quot;10&quot;</code> before <code>&quot;9&quot;</code>.</p>
+        <code>&quot;10&quot;</code> before <code>&quot;9&quot;</code>. Both ends of a <code>range</code> are included, and a range whose first
+        key comes after its last in that order finds nothing, so <code>range(&quot;10&quot;, &quot;9&quot;)</code>
+        finds both keys while <code>range(&quot;9&quot;, &quot;10&quot;)</code> finds neither.</p>
         <p>Your code reads what it has written straight away. The writes are saved at
         each commit, along with the records you returned and the offsets read, to a topic
         named <code>&lt;application id&gt;-&lt;store&gt;-changelog</code>. A member that takes over the work
@@ -277,7 +279,8 @@
             </tr>
           </tbody>
         </table>
-        <p>Both ends of a range are included. Reads over several keys go by window start, then
+        <p>Both ends of a range are included, and a range the wrong way round, of keys or of
+        starts, finds nothing. Reads over several keys go by window start, then
         by the order of the keys&#39; serialized bytes, and the <code>reverse</code> reads give the exact
         opposite order. <code>delete(key, start)</code> removes one window.</p>
         <p><code>retention</code> decides how long a window lasts. A window has expired once the latest

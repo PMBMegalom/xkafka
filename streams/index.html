@@ -199,6 +199,13 @@
         <code>None</code>, so a <code>None</code> value is written as a tombstone. <code>Serde.utf8</code>, <code>Serde.long</code>
         and <code>Serde.bytes</code> write the same bytes as Java&#39;s <code>Serdes.String()</code>,
         <code>Serdes.Long()</code> and <code>Serdes.ByteArray()</code>.</p>
+        <p>A value of <code>None</code> is what Java Streams calls a null value, and the steps that
+        drop a record with a null value in Java drop it here too: <code>count</code>, <code>aggregate</code>
+        and <code>reduce</code> of grouped records, sliding windows, and joins of a stream with a
+        table, a global table or another stream. A stream joined with another still
+        writes such a record to its store&#39;s changelog, as Java&#39;s does, without keeping
+        or joining it. Time windows and sessions aggregate it, as Java&#39;s do. A serde
+        without <code>.option</code> fails on a record without a value instead.</p>
         <p>Every step has a name, given as a <code>Named</code>: a pipeline&#39;s source, each step, and
         its <code>to</code>. Names label the program&#39;s steps in
         <a href="#describing-a-program">its description</a>. A step that keeps a store also takes the
