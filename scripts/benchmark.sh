@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Measures produce, consume and streams rates on each backend against one local broker, which scripts/with-kafka.sh starts.
+# Measures produce, consume and streams rates on each backend against one Kafka broker, which it runs on this machine with the `java` of JAVA_HOME
+# or the path. The broker is not in a container, as scripts/with-kafka.sh starts them: on macOS a container's ports are forwarded to it through
+# the container runtime, which limits the rates measured and takes processor time from the clients.
 #
 #   scripts/benchmark.sh [jvm|js|native|all]
 #
@@ -64,4 +66,80 @@ if [[ "$librdkafka_baseline" == true ]]; then
   run="$run && $baseline"
 fi
 
-exec "$script_dir/with-kafka.sh" --directory "$benchmarks_dir" bash -c "$run"
+# The Apache Kafka release the integration tests' broker image holds, downloaded once into target and checked against its published checksum.
+kafka_version=4.3.1
+kafka_sha512=c7d7b2318cb51aa0c61d3246a51c349210073c5c9b754947ef965a439f2f939e8600f204e134a75ac31faf3829c9370960ef7c6a9886c8a1dbf0339a21f4c54c
+kafka_home="$project_dir/target/kafka_2.13-$kafka_version"
+if [[ ! -x "$kafka_home/bin/kafka-server-start.sh" ]]; then
+  archive="$project_dir/target/kafka_2.13-$kafka_version.tgz"
+  mkdir -p "$project_dir/target"
+  curl --fail --silent --show-error --location --retry 5 --output "$archive" \
+    "https://archive.apache.org/dist/kafka/$kafka_version/kafka_2.13-$kafka_version.tgz"
+  if [[ "$(shasum -a 512 "$archive" | cut -d ' ' -f 1)" != "$kafka_sha512" ]]; then
+    rm -f "$archive"
+    echo "the Kafka $kafka_version download does not match its checksum" >&2
+    exit 1
+  fi
+  tar -xzf "$archive" -C "$project_dir/target"
+  rm -f "$archive"
+fi
+
+# One broker that is also its own controller, set as the integration tests' main broker is, with fresh data each run, kept with its log when
+# the run fails.
+port=19092
+if (echo >"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+  echo "port $port is in use; stop what listens on it first" >&2
+  exit 1
+fi
+broker_dir="$project_dir/target/benchmark-broker-$$"
+mkdir -p "$broker_dir"
+cat >"$broker_dir/server.properties" <<EOF
+node.id=1
+process.roles=broker,controller
+listeners=PLAINTEXT://127.0.0.1:$port,CONTROLLER://127.0.0.1:$((port + 10000))
+advertised.listeners=PLAINTEXT://127.0.0.1:$port
+listener.security.protocol.map=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+inter.broker.listener.name=PLAINTEXT
+controller.listener.names=CONTROLLER
+controller.quorum.voters=1@127.0.0.1:$((port + 10000))
+log.dirs=$broker_dir/data
+offsets.topic.replication.factor=1
+group.initial.rebalance.delay.ms=0
+group.streams.min.heartbeat.interval.ms=500
+group.streams.heartbeat.interval.ms=500
+group.streams.num.standby.replicas=1
+transaction.state.log.min.isr=1
+transaction.state.log.replication.factor=1
+share.coordinator.state.topic.replication.factor=1
+share.coordinator.state.topic.min.isr=1
+EOF
+"$kafka_home/bin/kafka-storage.sh" format --cluster-id 4L6g3nShT-eMCtK--X86sw --config "$broker_dir/server.properties" >"$broker_dir/format.log" 2>&1 \
+  || { cat "$broker_dir/format.log" >&2; exit 1; }
+LOG_DIR="$broker_dir/logs" "$kafka_home/bin/kafka-server-start.sh" "$broker_dir/server.properties" >"$broker_dir/broker.log" 2>&1 &
+broker=$!
+cleanup() {
+  status=$?
+  set +e
+  # Bash 3.2, as macOS ships it, reports 0 here when an unbound variable stopped the script, so only a finished run counts as success.
+  [[ "$status" -ne 0 || "${finished:-}" == 1 ]] || status=1
+  kill "$broker" 2>/dev/null
+  wait "$broker" 2>/dev/null
+  if [[ "$status" -eq 0 ]]; then
+    rm -rf "$broker_dir"
+  else
+    tail -50 "$broker_dir/broker.log"
+    echo "the broker's data and log are in $broker_dir" >&2
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+for _ in $(seq 1 60); do
+  if "$kafka_home/bin/kafka-broker-api-versions.sh" --bootstrap-server "127.0.0.1:$port" >/dev/null 2>&1; then break; fi
+  kill -0 "$broker" 2>/dev/null || { echo "the broker stopped" >&2; exit 1; }
+  sleep 1
+done
+"$kafka_home/bin/kafka-broker-api-versions.sh" --bootstrap-server "127.0.0.1:$port" >/dev/null
+
+export XKAFKA_INTEGRATION_BOOTSTRAP_SERVERS="127.0.0.1:$port"
+(cd "$benchmarks_dir" && bash -c "$run")
+finished=1
