@@ -32,6 +32,9 @@ private[xkafka] object ClientProperties:
   /** The Java producer's own partitioner is the one every backend follows. */
   val producer: Map[String, String] = Map.empty
 
+  /** The Java consumer fetches a partition again as soon as it has handed out what it fetched, so it needs no defaults of its own. */
+  val consumerDefaults: Map[String, String] = Map.empty
+
   /** The Java consumer bounds the calls given no timeout of their own, such as reading a position, by its default API timeout. */
   def consumer[F[_], K, V](settings: ConsumerSettings[F, K, V]): Map[String, String] =
     Map("default.api.timeout.ms" -> settings.requestTimeout.toMillis.toString) ++

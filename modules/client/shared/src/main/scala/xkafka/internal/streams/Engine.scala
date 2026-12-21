@@ -124,7 +124,7 @@ private[xkafka] object Engine:
     val connections = Connections(PlatformSockets[F], PlatformCrypto[F], settings, closeTimeout)
     val servers     = settings.bootstrapServers.toList.mkString(",")
     val properties  =
-      settings.properties ++ ClientProperties.security(settings.security) ++ ClientProperties(settings) ++
+      ClientProperties.consumerDefaults ++ settings.properties ++ ClientProperties.security(settings.security) ++ ClientProperties(settings) ++
         ClientProperties.fetchWait(fetchWait, settings.properties)
     def consumer(isolation: String, reportEnds: Boolean): Resource[F, driver.Client] =
       Resource.make(
