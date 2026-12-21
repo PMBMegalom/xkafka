@@ -146,7 +146,7 @@ object Deserializer:
       override def deserialize(topic: Topic, headers: Headers, bytes: Option[Chunk[Byte]]): F[A] = F.fromEither(read(topic, headers, bytes))
       override private[xkafka] val pureDeserialize: Option[(Topic, Headers, Option[Chunk[Byte]]) => Either[Throwable, A]] = Some(read)
 
-  def utf8[F[_]: ApplicativeThrow]: Deserializer[F, String] = bytes[F].map(value => Bytes.read(value)(new String(_, _, _, StandardCharsets.UTF_8)))
+  def utf8[F[_]: ApplicativeThrow]: Deserializer[F, String] = bytes[F].map(value => Bytes.read(value)(Utf8.decode))
 
 /** How a program writes and reads one type, as a streams program needs for the topics it both writes and reads. */
 final case class Serde[F[_], A](serializer: Serializer[F, A], deserializer: Deserializer[F, A]):
