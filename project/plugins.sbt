@@ -9,7 +9,7 @@ addSbtPlugin("com.eed3si9n"     % "sbt-buildinfo"       % "0.14.0")
 addSbtPlugin("com.thesamet"     % "sbt-protoc"          % "1.1.0")
 
 // ScalaPB generates the Scala messages the ScalaPB bridge's tests read and write.
-libraryDependencies += "com.thesamet.scalapb" %% "compilerplugin" % "0.11.22"
+libraryDependencies += "com.thesamet.scalapb" %% "compilerplugin" % "1.0.0"
 
 // smithy4s generates the Scala types the smithy4s bridge's tests read and write, from Smithy files.
 addSbtPlugin("com.disneystreaming.smithy4s" % "smithy4s-sbt-codegen" % "0.19.14")
