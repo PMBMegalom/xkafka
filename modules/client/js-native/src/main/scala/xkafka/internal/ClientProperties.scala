@@ -33,6 +33,12 @@ private[xkafka] object ClientProperties:
   /** librdkafka hashes keys with CRC32 by default; Java's murmur2 sends each key to the partition a Java producer would. */
   val producer: Map[String, String] = Map("partitioner" -> "murmur2_random")
 
+  /** librdkafka stops fetching for `fetch.queue.backoff.ms`, 1 s unless set, once a consumer's queue holds `queued.min.messages`. A consumer slower
+    * than its fetches fills the queue, and one that then empties it sooner waits out the rest; 50 ms keeps it fetching. The properties given still
+    * win.
+    */
+  val consumerDefaults: Map[String, String] = Map("fetch.queue.backoff.ms" -> "50")
+
   /** librdkafka bounds each call by the timeout it is given, so a consumer needs only its fetch wait. */
   def consumer[F[_], K, V](settings: ConsumerSettings[F, K, V]): Map[String, String] = fetchWait(settings.fetchWait)
 

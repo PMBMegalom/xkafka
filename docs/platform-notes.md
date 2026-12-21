@@ -9,6 +9,14 @@ On the JVM each consumer uses one thread of its own. Everything else about how a
 consumer joins its group and reads records is the same on every platform; see
 [Consuming](consuming.md).
 
+On Scala.js and Scala Native, librdkafka fetches records ahead of the consumer
+and stops fetching for a while once more are waiting than its
+`queued.min.messages` property, 100,000 unless set. A consumer that reads more
+slowly than records arrive fills that queue, and if it then empties the queue
+before the pause ends, it waits with nothing to read. xkafka sets the pause,
+`fetch.queue.backoff.ms`, to 50 ms instead of librdkafka's 1 second. Set the
+property in the client's or the consumer's properties to change it.
+
 ## Scala Native
 
 Scala Native needs librdkafka 2.16.0, the release xkafka is built and tested

@@ -215,7 +215,7 @@ private[xkafka] final class DriverClient[F[_]](val driver: KafkaDriver[F], forSt
       settings.groupId.value,
       ClientProperties.autoOffsetReset(settings.autoOffsetReset),
       // The Java consumer asks the broker to create a topic it looks up, which librdkafka does not, so neither does. A property given still wins.
-      Map("allow.auto.create.topics" -> "false") ++ settings.client.properties ++
+      Map("allow.auto.create.topics" -> "false") ++ ClientProperties.consumerDefaults ++ settings.client.properties ++
         settings.properties.updated("isolation.level", isolationLevel(settings.isolationLevel)) ++
         ClientProperties.security(settings.client.security) ++ ClientProperties(settings.client) ++ ClientProperties.consumer(settings) ++
         settings.managedProperties,

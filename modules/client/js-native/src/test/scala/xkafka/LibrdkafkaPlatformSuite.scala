@@ -26,9 +26,10 @@ import java.util.concurrent.TimeoutException
 import scala.concurrent.duration.*
 
 import cats.data.{NonEmptyList, NonEmptySet}
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import fs2.Chunk
 import munit.CatsEffectSuite
+import internal.driver.KafkaDriver
 
 final class LibrdkafkaPlatformSuite extends CatsEffectSuite:
   test("loads librdkafka through the shim"):
@@ -61,6 +62,44 @@ final class LibrdkafkaPlatformSuite extends CatsEffectSuite:
 
     assertEquals(internal.ClientProperties.consumer(settings), Map("fetch.wait.max.ms" -> "300000"))
     KafkaClient[IO].consumer(settings, Selection.Topics(NonEmptySet.one(topic))).use(_ => IO.unit)
+
+  test("a consumer fetches again 50 ms after librdkafka's queue was full, unless the client's or the consumer's properties say otherwise"):
+    val deserializer = Deserializer.utf8[IO]
+    val group        = ConsumerGroup.from("native-fetch-backoff").toOption.get
+    val topic        = Topic.from("events").toOption.get
+    def backoff(client: Map[String, String], consumer: Map[String, String]): IO[List[Option[String]]] =
+      val settings = ClientSettings.from(NonEmptyList.one("localhost:9092"), properties = client).toOption.get
+      val consumed = ConsumerSettings.from(settings, group, deserializer, deserializer, properties = consumer).toOption.get
+      // The consumer is made by librdkafka itself, which refuses a value it does not take.
+      LibrdkafkaPlatformSuite.recording(forward = true).flatMap: (driver, created) =>
+        new DriverClient[IO](driver).consumer(consumed, Selection.Topics(NonEmptySet.one(topic))).use(_ => IO.unit) *>
+          created.get.map(_.map(_.get("fetch.queue.backoff.ms")))
+    for
+      byDefault  <- backoff(Map.empty, Map.empty)
+      byClient   <- backoff(Map("fetch.queue.backoff.ms" -> "7"), Map.empty)
+      byConsumer <- backoff(Map("fetch.queue.backoff.ms" -> "7"), Map("fetch.queue.backoff.ms" -> "8"))
+    yield assertEquals((byDefault, byClient, byConsumer), (List(Some("50")), List(Some("7")), List(Some("8"))))
+
+  test("a streams application's consumers fetch again 50 ms after librdkafka's queue was full, unless the client's properties say otherwise"):
+    import streams.{ApplicationId, GlobalKTable, KStream, Named, Store, StreamsSettings, Topology}
+    val text = Serde.utf8[IO]
+    // A global table is read before the member joins its group, so its consumer is the first the application creates, before it reaches a broker.
+    val global  = GlobalKTable(Named("catalog"), Topic.from("catalog").toOption.get, text, text, Store("catalog"))
+    val program =
+      KStream(Named("read"), Topic.from("in").toOption.get, text, text).join(Named("join"), global)((key, _) => key)(_ + _)
+        .to(Named("write"), Topic.from("out").toOption.get, text, text)
+    def backoff(properties: Map[String, String]): IO[List[Option[String]]] =
+      val client   = ClientSettings.from(NonEmptyList.one("127.0.0.1:1"), properties = properties).toOption.get
+      val settings = StreamsSettings.from(client, ApplicationId.from("app").toOption.get).toOption.get
+      LibrdkafkaPlatformSuite.recording(forward = false).flatMap: (driver, created) =>
+        new DriverClient[IO](driver, forStreams = true).streams(settings, Topology.of(program).toOption.get).use(_ => IO.unit).attempt.flatMap:
+          outcome =>
+            assertEquals(outcome.left.map(_.getMessage), Left("created"))
+            created.get.map(_.map(_.get("fetch.queue.backoff.ms")))
+    for
+      byDefault <- backoff(Map.empty)
+      byClient  <- backoff(Map("fetch.queue.backoff.ms" -> "7"))
+    yield assertEquals((byDefault, byClient), (List(Some("50")), List(Some("7"))))
 
   test("a producer refuses work once its resource has closed"):
     val serializer = Serializer.const[IO, String](Some(Chunk.array(Array.emptyByteArray)))
@@ -145,3 +184,25 @@ final class LibrdkafkaPlatformSuite extends CatsEffectSuite:
     outcome.left.exists:
       case failure: KafkaException.BackendFailure => failure.getMessage.contains("enable.idempotence")
       case _                                      => false
+
+object LibrdkafkaPlatformSuite:
+  /** The platform's driver, keeping the properties each consumer is made with; with `forward` it then makes the consumer, and otherwise fails. */
+  def recording(forward: Boolean): IO[(KafkaDriver[IO], Ref[IO, List[Map[String, String]]])] =
+    Ref.of[IO, List[Map[String, String]]](Nil).map: created =>
+      val underlying = KafkaClientPlatform.driver[IO]
+      val driver     =
+        new KafkaDriver[IO]:
+          export underlying.{consumer as _, *}
+          override def consumer(
+              bootstrapServers: String,
+              clientId: Option[String],
+              groupId: String,
+              autoOffsetReset: String,
+              properties: Map[String, String],
+              reportEnds: Boolean,
+              maxPollRecords: Int
+          ): IO[Client] =
+            created.update(_ :+ properties) *>
+              (if forward then underlying.consumer(bootstrapServers, clientId, groupId, autoOffsetReset, properties, reportEnds, maxPollRecords)
+               else IO.raiseError(new IllegalStateException("created")))
+      (driver, created)
