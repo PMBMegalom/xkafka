@@ -85,7 +85,7 @@ val commonSettings = Seq(
 )
 
 lazy val kernel = crossProject(JVMPlatform, JSPlatform, NativePlatform)
-  .crossType(CrossType.Pure)
+  .crossType(CrossType.Full)
   .in(file("modules/kernel"))
   .settings(commonSettings)
   .settings(

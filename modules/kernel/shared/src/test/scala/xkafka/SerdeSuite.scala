@@ -131,6 +131,57 @@ final class SerdeSuite extends FunSuite:
 
     assertEquals(deserialized, Right(value))
 
+  test("UTF-8 deserializers read malformed bytes and a byte order mark as Java does, on every platform"):
+    def bytes(values: Int*): Array[Byte] = values.map(_.toByte).toArray
+    // Each malformed run of bytes is read as one U+FFFD, as Java reads it.
+    val cases =
+      List(
+        bytes()                                   -> "",
+        bytes(0x61, 0xc3, 0xa9, 0xe2, 0x82, 0xac) -> "a\u00e9\u20ac",
+        bytes(0xf0, 0x9d, 0x84, 0x9e)             -> "\ud834\udd1e",
+        bytes(0xd0, 0x96, 0xef, 0xbf, 0xbd)       -> "\u0416\ufffd",
+        bytes(0xf4, 0x8f, 0xbf, 0xbf)             -> "\udbff\udfff",
+        bytes(0xef, 0xbb, 0xbf, 0x61)             -> "\ufeffa",
+        bytes(0xff)                               -> "\ufffd",
+        bytes(0x80, 0x61)                         -> "\ufffda",
+        bytes(0xe2, 0x82)                         -> "\ufffd",
+        bytes(0xe2, 0x82, 0x41)                   -> "\ufffdA",
+        bytes(0xf0, 0x9f, 0x98)                   -> "\ufffd",
+        bytes(0xc0, 0x80)                         -> "\ufffd\ufffd",
+        bytes(0xe0, 0x80, 0x80)                   -> "\ufffd\ufffd\ufffd",
+        bytes(0xf0, 0x80, 0x80, 0x80)             -> "\ufffd\ufffd\ufffd\ufffd",
+        // The Unicode Standard's example of maximal subparts, in its section 3.9.
+        bytes(0xc0, 0xaf, 0xe0, 0x80, 0xbf, 0xf0, 0x81, 0x82, 0x41) -> "\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffdA",
+        bytes(0xf4, 0x90, 0x80, 0x80)                               -> "\ufffd\ufffd\ufffd\ufffd",
+        bytes(0xed)                                                 -> "\ufffd",
+        bytes(0xed, 0x9f, 0xbf)                                     -> "\ud7ff",
+        // Java reads the encoding of a surrogate, whole or cut short, as one run, where JavaScript's decoder reads one per byte.
+        bytes(0xed, 0xa0, 0x80)                   -> "\ufffd",
+        bytes(0xed, 0xa0)                         -> "\ufffd",
+        bytes(0xed, 0xa0, 0x41)                   -> "\ufffdA",
+        bytes(0x61, 0xed, 0xbf, 0xbf, 0x62)       -> "a\ufffdb",
+        bytes(0xed, 0xa0, 0x80, 0xed, 0xb0, 0x80) -> "\ufffd\ufffd"
+      )
+    cases.foreach: (input, expected) =>
+      // Within a larger array as well, as a chunk of a record's bytes can be.
+      val within = Chunk.array(bytes(0x7a) ++ input ++ bytes(0x7a), 1, input.length)
+      assertEquals(Deserializer.utf8[ThrowableOr].deserialize(topic, Headers.empty, Some(Chunk.array(input))), Right(expected), input.toList)
+      assertEquals(Deserializer.utf8[ThrowableOr].deserialize(topic, Headers.empty, Some(within)), Right(expected), input.toList)
+      assertEquals(Header("k", Some(within)).as[String], Right(expected), input.toList)
+
+  test("the UTF-8 decoder written for Scala Native reads random bytes as each platform's UTF-8 deserializer does, the JVM's being Java's own"):
+    val random = new scala.util.Random(20261220L)
+    // The bytes that start, continue or end each kind of sequence, and those just outside each range.
+    val edges =
+      Vector(
+        0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xff
+      )
+    (1 to 100000).foreach: _ =>
+      val bytes = Array.fill(random.nextInt(16))((if random.nextInt(3) == 0 then random.nextInt(256) else edges(random.nextInt(edges.length))).toByte)
+      val offset = random.nextInt(bytes.length + 1)
+      val length = random.nextInt(bytes.length - offset + 1)
+      assertEquals(Utf8Decoder.decode(bytes, offset, length), Utf8.decode(bytes, offset, length), (bytes.toList, offset, length))
+
   test("option codecs preserve Kafka nulls"):
     val serializer   = Serializer.utf8[Option].option
     val deserializer = Deserializer.utf8[ThrowableOr].option
