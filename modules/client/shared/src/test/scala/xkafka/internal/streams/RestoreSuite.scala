@@ -47,7 +47,9 @@ final class RestoreSuite extends CatsEffectSuite:
 
   private def text(value: String): Chunk[Byte] = Chunk.array(value.getBytes)
 
-  /** The record for `key` in partition `n`, at `millis`, with no key where `key` is empty and no value where `value` is none. */
+  /** The record for `key` in partition `n`, at `millis`, with no key where `key` is empty and no value where `value` is none. Tests against the
+    * broker write at the current time: records written in 1970 fall outside the broker's retention, which deletes them while the test runs.
+    */
   private def record(topic: Topic, n: Int, key: String, value: Option[String], millis: Long): ProducerRecord[Option[String], Option[String]] =
     ProducerRecord(topic, Option.when(key.nonEmpty)(key), value, Some(Partition.from(n).orFail), Some(Timestamp.fromEpochMillis(millis)))
 
@@ -99,11 +101,12 @@ final class RestoreSuite extends CatsEffectSuite:
           Resource.make(
             driver.consumer(broker, None, s"xkafka-restore-$backend", "earliest", Map("isolation.level" -> isolation), reportEnds = true)
           )(driver.destroyConsumer)
-        create(broker, table) *> transactionally(broker)(
-          _.produce(NonEmptyList.fromListUnsafe(keys.zipWithIndex.map((key, n) => record(table, n % 2, key, Some("v"), 1000L)))).void
-        ) *> settled(broker, table) *> consumer.use: client =>
-          GlobalStores(driver, client, List(read), _ => IO.pure(2), TaskStore.memory[IO]).use: held =>
-            held.stores("gs").all.map(all => assertEquals(all.map(key => new String(key._1.toArray)).toSet, keys.toSet))
+        IO.realTime.map(_.toMillis).flatMap: now =>
+          create(broker, table) *> transactionally(broker)(
+            _.produce(NonEmptyList.fromListUnsafe(keys.zipWithIndex.map((key, n) => record(table, n % 2, key, Some("v"), now)))).void
+          ) *> settled(broker, table) *> consumer.use: client =>
+            GlobalStores(driver, client, List(read), _ => IO.pure(2), TaskStore.memory[IO]).use: held =>
+              held.stores("gs").all.map(all => assertEquals(all.map(key => new String(key._1.toArray)).toSet, keys.toSet))
 
   for broker <- server.toList do
     test("a store whose position is past its changelog's end, as after the topic was made anew, is emptied and restored from the start"):
@@ -114,8 +117,9 @@ final class RestoreSuite extends CatsEffectSuite:
             driver.consumer(broker, None, s"xkafka-restore-$backend", "earliest", Map("isolation.level" -> "read_committed"), reportEnds = true)
           )(driver.destroyConsumer)
         for
+          now   <- IO.realTime.map(_.toMillis)
           _     <- create(broker, changelog)
-          _     <- transactionally(broker)(_.produce(NonEmptyList.of("k1", "k2").map(key => record(changelog, 0, key, Some("v"), 1000L))).void)
+          _     <- transactionally(broker)(_.produce(NonEmptyList.of("k1", "k2").map(key => record(changelog, 0, key, Some("v"), now))).void)
           _     <- settled(broker, changelog)
           store <- TaskStore.memory[IO].apply("s", None, StoreContents.empty)
           _     <- store.write(StoreContents.unchanged.updated(text("gone"), Some(Stored(text("v"), 1L))), Map(0 -> 50L))
@@ -138,10 +142,11 @@ final class RestoreSuite extends CatsEffectSuite:
           (name, time, held) =>
             TaskStore.memory[IO].apply(name, time, held).flatTap: store =>
               store.write(StoreContents.unchanged.updated(text("gone"), Some(Stored(text("v"), 1L))), Map(0 -> 50L, 1 -> 50L))
-        create(broker, table) *> transactionally(broker)(_.produce(NonEmptyList.of(record(table, 0, "k1", Some("v"), 1000L))).void) *>
-          settled(broker, table) *> consumer.use: client =>
-            GlobalStores(driver, client, List(read), _ => IO.pure(2), kept).use: held =>
-              held.stores("gs").all.map(all => assertEquals(all.map(key => new String(key._1.toArray)).toSet, Set("k1")))
+        IO.realTime.map(_.toMillis).flatMap: now =>
+          create(broker, table) *> transactionally(broker)(_.produce(NonEmptyList.of(record(table, 0, "k1", Some("v"), now))).void) *>
+            settled(broker, table) *> consumer.use: client =>
+              GlobalStores(driver, client, List(read), _ => IO.pure(2), kept).use: held =>
+                held.stores("gs").all.map(all => assertEquals(all.map(key => new String(key._1.toArray)).toSet, Set("k1")))
 
   test(
     "each store's changes from a batch of its changelog keep each key's latest value with its record's time, and a record without a value removes it"
@@ -244,11 +249,13 @@ final class RestoreSuite extends CatsEffectSuite:
           Resource.make(
             driver.consumer(broker, None, s"xkafka-restore-$backend", "earliest", Map("isolation.level" -> "read_committed"), reportEnds = true)
           )(driver.destroyConsumer)
-        create(broker, table) *> transactionally(broker)(_.produce(NonEmptyList.of(record(table, 0, "k", Some("raw"), 1000L))).void) *>
-          settled(broker, table) *> consumer.use: client =>
-            GlobalStores(driver, client, List(read), _ => IO.pure(2), TaskStore.memory[IO]).use: held =>
-              held.stores("gs").all
-                .map(all => assertEquals(all.map((key, stored) => (new String(key.toArray), new String(stored.value.toArray))), Vector("k" -> "raw")))
+        IO.realTime.map(_.toMillis).flatMap: now =>
+          create(broker, table) *> transactionally(broker)(_.produce(NonEmptyList.of(record(table, 0, "k", Some("raw"), now))).void) *>
+            settled(broker, table) *> consumer.use: client =>
+              GlobalStores(driver, client, List(read), _ => IO.pure(2), TaskStore.memory[IO]).use: held =>
+                held.stores("gs").all.map(all =>
+                  assertEquals(all.map((key, stored) => (new String(key.toArray), new String(stored.value.toArray))), Vector("k" -> "raw"))
+                )
 
     test("a global table acquired again over the store it kept reads on from where it was, without reading its topic again"):
       Names.fresh:
@@ -264,7 +271,8 @@ final class RestoreSuite extends CatsEffectSuite:
           val open: TaskStore.Open[IO] = (_, _, _) => IO.pure(kept)
           def acquired                 = consumer.use(client => GlobalStores(driver, client, List(read), _ => IO.pure(2), open).use_)
           for
-            _     <- create(broker, table) *> transactionally(broker)(_.produce(NonEmptyList.of(record(table, 0, "k", Some("v"), 1000L))).void)
+            now   <- IO.realTime.map(_.toMillis)
+            _     <- create(broker, table) *> transactionally(broker)(_.produce(NonEmptyList.of(record(table, 0, "k", Some("v"), now))).void)
             _     <- settled(broker, table)
             _     <- acquired
             first <- kept.positions
@@ -299,11 +307,12 @@ final class RestoreSuite extends CatsEffectSuite:
           Resource.make(
             driver.consumer(broker, None, s"xkafka-restore-$backend", "earliest", Map("isolation.level" -> "read_committed"), reportEnds = true)
           )(driver.destroyConsumer)
-        create(broker, table) *> transactionally(broker)(_.produce(NonEmptyList.of(record(table, 0, "done", Some("v"), 1000L))).void) *>
-          settled(broker, table) *> transactionally(broker): open =>
-            open.produce(NonEmptyList.of(record(table, 0, "open", Some("v"), 1000L))).void *> consumer.use: client =>
-              GlobalStores(driver, client, List(read), _ => IO.pure(2), TaskStore.memory[IO]).use: held =>
-                held.stores("gs").all.map(all => assertEquals(all.map(key => new String(key._1.toArray)).toSet, Set("done")))
+        IO.realTime.map(_.toMillis).flatMap: now =>
+          create(broker, table) *> transactionally(broker)(_.produce(NonEmptyList.of(record(table, 0, "done", Some("v"), now))).void) *>
+            settled(broker, table) *> transactionally(broker): open =>
+              open.produce(NonEmptyList.of(record(table, 0, "open", Some("v"), now))).void *> consumer.use: client =>
+                GlobalStores(driver, client, List(read), _ => IO.pure(2), TaskStore.memory[IO]).use: held =>
+                  held.stores("gs").all.map(all => assertEquals(all.map(key => new String(key._1.toArray)).toSet, Set("done")))
 
   /** A consumer reading under read_committed and reporting the ends it reaches, as the engine's restore consumer does. */
   private def restoring(server: String): Resource[IO, driver.Client] =
@@ -319,7 +328,6 @@ final class RestoreSuite extends CatsEffectSuite:
         val changelog = topic("latest")
         val empty     = topic("empty")
         for
-          // Current times: records written in 1970 fall outside the broker's retention, which deletes them while the test runs.
           now <- IO.realTime.map(_.toMillis)
           _   <- create(server, changelog, empty)
           _   <-
